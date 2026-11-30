@@ -4,6 +4,7 @@ name: Release Docker Images Nightly (PPU)
 # repository root as the build context, published to GitHub Packages (ghcr.io)
 # with the built-in GITHUB_TOKEN. Runs on a daily schedule and can also be
 # triggered manually. Images are pushed only to ghcr.io.
+# Build t-head/sglang-for-sail release/v0.5.23 from source inside the Dockerfile.
 on:
   push:
     branches:
@@ -30,6 +31,10 @@ permissions:
   contents: read
   packages: write
 
+env:
+  SGLANG_REPOSITORY: https://github.com/t-head/sglang-for-sail.git
+  SGLANG_REF: release/v0.5.23
+
 jobs:
   build:
     # x86_64 Ubuntu 24.04 runner used for the PPU image build.
@@ -39,17 +44,31 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Pin SGLang source commit
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          commit=$(git ls-remote --exit-code "$SGLANG_REPOSITORY" "refs/heads/$SGLANG_REF" | awk '{print $1}')
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          printf 'SGLang source: `%s/tree/%s`, commit: `%s`\n' \
+            "${SGLANG_REPOSITORY%.git}" "$SGLANG_REF" "$commit" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
       - name: Compute image metadata
         id: meta
+        env:
+          SGLANG_SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
         run: |
           set -euo pipefail
           # ghcr.io image paths must be lowercase.
           owner_lc=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
           date_tag=$(date -u +%Y%m%d)
-          short_sha="${GITHUB_SHA::7}"
+          short_sha="${SGLANG_SOURCE_COMMIT::7}"
           # Derive SDK/CUDA versions from the same base image used by the build.
           base_image=$(sed -n 's/^ARG PPU_BASE_IMAGE=//p' docker/ppu.Dockerfile)
           if [[ ! "$base_image" =~ ^[^[:space:]]+:sdk([0-9]+\.[0-9]+\.[0-9]+)-[^[:space:]]*-cuda([0-9]+\.[0-9]+(\.[0-9]+)?)-[^[:space:]]+$ ]]; then
@@ -65,7 +84,7 @@ jobs:
           echo "base_image=${base_image}" >> "$GITHUB_OUTPUT"
           # Docker tags forbid "/" and some git-allowed chars, so sanitize the
           # branch name (e.g. feat/foo -> feat-foo) before embedding it.
-          branch=$(echo "${{ github.ref_name }}" | sed 's|/|-|g; s/[^A-Za-z0-9._-]/-/g')
+          branch=$(echo "$SGLANG_REF" | sed 's|/|-|g; s/[^A-Za-z0-9._-]/-/g')
           echo "image=ghcr.io/${owner_lc}/sglang-ppu-nightly" >> "$GITHUB_OUTPUT"
           echo "tag=${branch}-${date_tag}-cuda${cuda_version}-sdk${sdk_version}-${short_sha}" >> "$GITHUB_OUTPUT"
           echo "rolling=nightly" >> "$GITHUB_OUTPUT"
@@ -90,7 +109,11 @@ jobs:
             ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.rolling }}
           build-args: |
             PPU_BASE_IMAGE=${{ steps.meta.outputs.base_image }}
-            SGLANG_BUILD_COMMIT=${{ github.sha }}
+            SGLANG_INSTALL_MODE=source
+            SGLANG_REPOSITORY=${{ env.SGLANG_REPOSITORY }}
+            SGLANG_REF=${{ env.SGLANG_REF }}
+            SGLANG_SOURCE_COMMIT=${{ steps.source.outputs.commit }}
+            SGLANG_BUILD_COMMIT=${{ steps.source.outputs.commit }}
             SGLANG_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
             SGLANG_IMAGE_TAG=${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
 
