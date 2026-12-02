@@ -15,8 +15,7 @@ ARG PPU_BASE_IMAGE=pkg.flytiger-eco.com/docker_release/pytorch:sdk2.2.1-2.13.0-u
 ARG BUILD_TYPE=runtime_common,tracing
 # packages installs from PPU_PACKAGES; source builds SGLang/kernel from the selected repository and branch.
 ARG SGLANG_INSTALL_MODE=packages
-# Required only in source mode; supplied by the nightly workflow repository variable.
-ARG SGLANG_REPOSITORY=
+ARG SGLANG_REPOSITORY=https://github.com/t-head/sglang-for-sail.git
 ARG SGLANG_REF=release/v1.0.0
 # CI can pin a source commit to keep source, cache and image metadata consistent.
 ARG SGLANG_SOURCE_COMMIT=
@@ -208,8 +207,7 @@ ARG SGLANG_SOURCE_COMMIT
 # Consume the source commit in a separate layer to preserve other PPU wheel caches.
 # Reuse preinstalled Rust; updating lower-layer toolchains can fail with EXDEV on OverlayFS.
 RUN if [ "${SGLANG_INSTALL_MODE}" = source ]; then \
-        test -n "${SGLANG_REPOSITORY}" || { echo "SGLANG_REPOSITORY is required for source mode" >&2; exit 1; } \
-        && git clone --branch "${SGLANG_REF}" --single-branch \
+        git clone --branch "${SGLANG_REF}" --single-branch \
             "${SGLANG_REPOSITORY}" /build/sglang \
         && if [ -n "${SGLANG_SOURCE_COMMIT}" ]; then \
             git -C /build/sglang fetch origin "${SGLANG_SOURCE_COMMIT}" \
@@ -327,7 +325,7 @@ RUN python3 -c "from torchcodec.decoders import AudioDecoder, VideoDecoder; from
 
 RUN --mount=type=cache,target=/root/.cache/pip \
     python3 -m pip install -c /sgl-workspace/constraints.txt \
-    blake3 \
+    blake3==1.0.11 \
     && python3 -c "import blake3; from importlib.metadata import version; print('blake3:', version('blake3'))"
 
 ENV SGLANG_RUST_BUILD_MODE=never \
@@ -379,7 +377,7 @@ ARG SGLANG_IMAGE_TAG=local/sglang-ppu:release-v1.0.0
 ENV SGLANG_BUILD_COMMIT=${SGLANG_BUILD_COMMIT:-unknown} \
     SGLANG_BUILD_URL=${SGLANG_BUILD_URL:-} \
     SGLANG_IMAGE_TAG=${SGLANG_IMAGE_TAG:-local/sglang-ppu:release-v1.0.0}
-LABEL org.opencontainers.image.source="https://github.com/flytiger-eco/sglang-for-sail" \
+LABEL org.opencontainers.image.source="https://github.com/t-head/sglang-for-sail" \
       org.opencontainers.image.revision="${SGLANG_BUILD_COMMIT}" \
       org.opencontainers.image.version="${SGLANG_IMAGE_TAG}" \
       org.opencontainers.image.url="${SGLANG_BUILD_URL}" \

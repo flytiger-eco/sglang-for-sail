@@ -4,7 +4,7 @@ name: Release Docker Images Nightly (PPU)
 # repository root as the build context, published to GitHub Packages (ghcr.io)
 # with the built-in GITHUB_TOKEN. Runs on a daily schedule and can also be
 # triggered manually. Images are pushed only to ghcr.io.
-# Build the configured SGLang release/v1.0.0 source inside the Dockerfile.
+# Build t-head/sglang-for-sail release/v1.0.0 from source inside the Dockerfile.
 on:
   push:
     branches:
@@ -32,7 +32,7 @@ permissions:
   packages: write
 
 env:
-  SGLANG_REPOSITORY: ${{ vars.SGLANG_REPOSITORY }}
+  SGLANG_REPOSITORY: https://github.com/t-head/sglang-for-sail.git
   SGLANG_REF: release/v1.0.0
 
 jobs:
@@ -49,10 +49,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -z "${SGLANG_REPOSITORY}" ]]; then
-            echo "::error::Set the SGLANG_REPOSITORY repository variable for source builds."
-            exit 1
-          fi
           commit=$(git ls-remote --exit-code "$SGLANG_REPOSITORY" "refs/heads/$SGLANG_REF" | awk '{print $1}')
           [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
