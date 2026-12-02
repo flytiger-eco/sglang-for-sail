@@ -1,6 +1,6 @@
 name: Release Docker Images (PPU Packages)
 
-# Manually build and publish to ghcr.io using the SGLang version pinned in PPU_PACKAGES.
+# Manually build and publish to ghcr.io using the SGLang versions selected by workflow inputs.
 # Use a separate image name to avoid overwriting source-built nightly images.
 on:
   workflow_dispatch:
@@ -10,6 +10,16 @@ on:
         required: false
         type: boolean
         default: true
+      SGLANG_VER_OR_URL:
+        description: 'SGLang wheel batch date (YYYY-MM-DD-HHMM), full wheel URL, or package version'
+        required: true
+        type: string
+        default: '2026-12-02-1855'
+      SGL_KERNEL_VER_OR_URL:
+        description: 'SGLang kernel wheel batch date (YYYY-MM-DD-HHMM), full wheel URL, or package version'
+        required: true
+        type: string
+        default: '2026-12-02-1855'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -27,6 +37,24 @@ jobs:
       - name: Checkout image build configuration
         uses: actions/checkout@v4
 
+      - name: Normalize wheel inputs
+        id: wheels
+        env:
+          SGLANG_VER_OR_URL: ${{ inputs.SGLANG_VER_OR_URL }}
+          SGL_KERNEL_VER_OR_URL: ${{ inputs.SGL_KERNEL_VER_OR_URL }}
+        run: |
+          set -euo pipefail
+          for name in SGLANG_VER_OR_URL SGL_KERNEL_VER_OR_URL; do
+            value="${!name}"
+            value="${value#"${value%%[![:space:]]*}"}"
+            value="${value%"${value##*[![:space:]]}"}"
+            if [[ -z "$value" || "$value" == *[[:space:]]* ]]; then
+              echo "::error::${name} must be non-empty and contain no whitespace"
+              exit 1
+            fi
+            printf '%s=%s\n' "$name" "$value" >> "$GITHUB_OUTPUT"
+          done
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -38,7 +66,7 @@ jobs:
         run: |
           set -euo pipefail
           owner_lc=$(echo "$REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
-          date_tag=$(date -u +%Y%m%d)
+          date_tag=$(date -u +%y%m%d%H%M)
           short_sha="${GITHUB_SHA::7}"
           base_image=$(sed -n 's/^ARG PPU_BASE_IMAGE=//p' docker/ppu.Dockerfile)
           if [[ ! "$base_image" =~ ^[^[:space:]]+:sdk([0-9]+\.[0-9]+\.[0-9]+)-[^[:space:]]*-cuda([0-9]+\.[0-9]+(\.[0-9]+)?)-[^[:space:]]+$ ]]; then
@@ -53,7 +81,7 @@ jobs:
           branch=$(echo "$REF_NAME" | sed 's|/|-|g; s/[^A-Za-z0-9._-]/-/g')
           echo "base_image=${base_image}" >> "$GITHUB_OUTPUT"
           echo "image=ghcr.io/${owner_lc}/sglang-ppu" >> "$GITHUB_OUTPUT"
-          echo "tag=${branch}-${date_tag}-cuda${cuda_version}-sdk${sdk_version}-${short_sha}" >> "$GITHUB_OUTPUT"
+          echo "tag=${branch}-${date_tag}-cuda${cuda_version}-sdk${sdk_version}-${short_sha}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
           echo "rolling=packages-v1.0.0" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GitHub Packages
@@ -78,6 +106,8 @@ jobs:
           build-args: |
             PPU_BASE_IMAGE=${{ steps.meta.outputs.base_image }}
             SGLANG_INSTALL_MODE=packages
+            SGLANG_VER_OR_URL=${{ steps.wheels.outputs.SGLANG_VER_OR_URL }}
+            SGL_KERNEL_VER_OR_URL=${{ steps.wheels.outputs.SGL_KERNEL_VER_OR_URL }}
             SGLANG_BUILD_COMMIT=${{ github.sha }}
             SGLANG_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
             SGLANG_IMAGE_TAG=${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}

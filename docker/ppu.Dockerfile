@@ -19,7 +19,10 @@ ARG SGLANG_REPOSITORY=https://github.com/t-head/sglang-for-sail.git
 ARG SGLANG_REF=release/v1.0.0
 # CI can pin a source commit to keep source, cache and image metadata consistent.
 ARG SGLANG_SOURCE_COMMIT=
-# Match the community v1.0.0 Python dependency pins.# Match the community v1.0.0 Python dependency pins.
+# In packages mode, accept a batch date, a full wheel URL, or a package version.
+ARG SGLANG_VER_OR_URL=2026-12-02-1855
+ARG SGL_KERNEL_VER_OR_URL=2026-12-02-1855
+# Match the community v1.0.0 Python dependency pins.
 ARG TRANSFORMERS_VERSION=5.19.0
 ARG DEEPSEEK_RECIPE_VERSION=0.2.0
 ARG PIP_DEFAULT_INDEX
@@ -48,8 +51,6 @@ ARG PPU_PACKAGES="\
     https://pkg.flytiger-eco.com/artifactory/github_generic/nightly/flytiger-eco/pla/master+4f83c18.ppu2.2.0/pla-1.1.0+4f83c18.cuda13.0.0.ubuntu2404.sdk2.2.0-cp312-cp312-linux_x86_64.whl \
     nvidia-dali-cuda130==1.53.0+v0.1.0.ppu2.2.0 \
     sailify==1.0.0+ppu2.2.1 \
-    https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-02-1855/sglang-1.0.0-1g646722ae8d11-cp312-cp312-linux_x86_64.whl \
-    https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-02-1855/sglang_kernel-0.4.11-1g646722ae8d11-cp310-abi3-linux_x86_64.whl \
     sglang_router==0.3.2+v0.1.0.ppu2.2.0 \
     tilelang==0.1.12+v0.1.0.ppu2.2.0 \
     torch_memory_saver==0.0.9+v0.1.0.ppu2.2.0 \
@@ -130,8 +131,8 @@ RUN if [ -n "${PIP_DEFAULT_INDEX}" ]; then \
 
 # Keep the base image Torch build; disable build isolation for PPU wrappers.
 RUN --mount=type=cache,target=/root/.cache/pip \
-    python3 -m pip install --upgrade pip \
-    && python3 -m pip install \
+    PIP_EXTRA_INDEX_URL='' python3 -m pip install --upgrade pip \
+    && PIP_EXTRA_INDEX_URL='' python3 -m pip install \
         "setuptools>=75" \
         "setuptools-rust>=1.11" \
         "setuptools-scm>=8" \
@@ -171,6 +172,8 @@ ARG MAX_JOBS
 ARG PPU_PACKAGES
 ARG PPU_TORCH_PACKAGES
 ARG SGLANG_INSTALL_MODE
+ARG SGLANG_VER_OR_URL
+ARG SGL_KERNEL_VER_OR_URL
 
 WORKDIR /build
 
@@ -183,8 +186,36 @@ RUN case "${SGLANG_INSTALL_MODE}" in \
 # os.rename to move prebuilt wheels; disable pip cache to keep temporary files
 # and output on the same filesystem and avoid EXDEV.
 RUN source "${PPU_SDK}/envsetup.sh" ppu \
+    && resolve_wheel_spec() { \
+        local package="$1" value="$2"; \
+        value="${value#"${value%%[![:space:]]*}"}"; \
+        value="${value%"${value##*[![:space:]]}"}"; \
+        if [[ -z "${value}" || "${value}" == *[[:space:]]* ]]; then \
+            printf '%s version/date/URL must be non-empty and contain no whitespace\n' "${package}" >&2; \
+            return 1; \
+        fi; \
+        if [[ "${value}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{4}$ ]]; then \
+            python3 -c 'import re, sys, urllib.parse, urllib.request; \
+package, date = sys.argv[1:3]; \
+base = f"https://pkg.flytiger-eco.com/artifactory/pypi_tmp/{date}/"; \
+html = urllib.request.urlopen(base, timeout=60).read().decode("utf-8"); \
+matches = sorted({urllib.parse.urljoin(base, href) for href in re.findall(r"href=\"([^\"]+\.whl)\"", html) if urllib.parse.urlparse(href).path.rsplit("/", 1)[-1].startswith(package + "-")}); \
+assert len(matches) == 1, f"Expected exactly one {package} wheel in {base}, found {len(matches)}"; \
+print(matches[0])' "${package}" "${value}"; \
+        elif [[ "${value}" == http://* || "${value}" == https://* ]]; then \
+            printf '%s\n' "${value}"; \
+        else \
+            printf '%s==%s\n' "${package}" "${value}"; \
+        fi; \
+    } \
+    && sglang_spec="" \
+    && sgl_kernel_spec="" \
+    && if [ "${SGLANG_INSTALL_MODE}" = packages ]; then \
+        sglang_spec="$(resolve_wheel_spec sglang "${SGLANG_VER_OR_URL}")" \
+        && sgl_kernel_spec="$(resolve_wheel_spec sglang_kernel "${SGL_KERNEL_VER_OR_URL}")"; \
+    fi \
     && mkdir -p /wheels \
-    && for spec in ${PPU_PACKAGES} ${PPU_TORCH_PACKAGES}; do \
+    && for spec in ${PPU_PACKAGES} ${PPU_TORCH_PACKAGES} ${sglang_spec} ${sgl_kernel_spec}; do \
         if [ "${SGLANG_INSTALL_MODE}" = source ]; then \
             case "${spec,,}" in \
                 sglang|sglang[=\<\>!~\[]*|*/sglang-*.whl) continue ;; \
@@ -192,7 +223,7 @@ RUN source "${PPU_SDK}/envsetup.sh" ppu \
             esac; \
         fi; \
         echo "==> Building ${spec}" \
-        && MAX_JOBS=${MAX_JOBS} python3 -m pip wheel \
+        && MAX_JOBS=${MAX_JOBS} PIP_EXTRA_INDEX_URL='' python3 -m pip wheel \
             --no-cache-dir --no-deps --no-build-isolation \
             --index-url "${PPU_PIP_INDEX}" --wheel-dir /wheels "${spec}" \
         || exit 1; \
@@ -223,7 +254,7 @@ RUN if [ "${SGLANG_INSTALL_MODE}" = source ]; then \
         && rustc --version && cargo --version \
         && cp /build/sglang/python/pyproject_other.toml /build/sglang/python/pyproject.toml \
         && cp /build/sglang/README.md /build/sglang/LICENSE /build/sglang/python/ \
-        && MAX_JOBS=${MAX_JOBS} CARGO_BUILD_JOBS=${MAX_JOBS} python3 -m pip wheel \
+        && MAX_JOBS=${MAX_JOBS} CARGO_BUILD_JOBS=${MAX_JOBS} PIP_EXTRA_INDEX_URL='' python3 -m pip wheel \
             --no-cache-dir --no-deps --no-build-isolation \
             --wheel-dir /wheels /build/sglang/python \
         || exit 1; \
@@ -270,7 +301,7 @@ ENV LD_LIBRARY_PATH="/opt/ffmpeg7/lib:${LD_LIBRARY_PATH}"
 
 COPY --from=ppu_wheels_builder /wheels /tmp/wheels/ppu
 RUN --mount=type=cache,target=/root/.cache/pip \
-    python3 -m pip install --no-deps /tmp/wheels/ppu/*.whl \
+    PIP_EXTRA_INDEX_URL='' python3 -m pip install --no-deps /tmp/wheels/ppu/*.whl \
     && for w in /tmp/wheels/ppu/*.whl; do \
         basename "$w" | cut -d- -f1; \
     done > /sgl-workspace/ppu_requirements.txt
@@ -288,19 +319,18 @@ print("\n".join(f"{n}=={version(n)}" for n in sorted(names)))' > /sgl-workspace/
 # Keep all PPU wheels available to the resolver to prevent index replacement.
 RUN --mount=type=cache,target=/root/.cache/pip \
     --mount=type=cache,target=/root/.cache/uv \
-    python3 -m pip install uv \
+    PIP_EXTRA_INDEX_URL='' python3 -m pip install uv \
     && echo "pyarrow<26" >> /sgl-workspace/ppu_constraints.txt \
     && echo "transformers==${TRANSFORMERS_VERSION}" >> /sgl-workspace/ppu_constraints.txt \
     && echo "deepseek-recipe==${DEEPSEEK_RECIPE_VERSION}" >> /sgl-workspace/ppu_constraints.txt \
     && set -- /tmp/wheels/ppu/sglang-*.whl \
     && test "$#" -eq 1 && test -f "$1" \
-    && uv pip install --system \
+    && UV_INDEX='' UV_EXTRA_INDEX_URL='' uv pip install --system \
+        --no-config \
         $(grep '==' /sgl-workspace/ppu_constraints.txt | cut -d= -f1 | sed 's/^/--only-binary /') \
         -c /sgl-workspace/ppu_constraints.txt \
         -r /sgl-workspace/ppu_requirements.txt \
         --index-url "${PPU_PIP_INDEX}" \
-        --extra-index-url https://pypi.org/simple \
-        --index-strategy unsafe-best-match \
         --find-links /tmp/wheels/ppu \
         "${1}[${BUILD_TYPE}]" ray \
         "deepseek-recipe==${DEEPSEEK_RECIPE_VERSION}" "transformers==${TRANSFORMERS_VERSION}" \
@@ -324,7 +354,7 @@ RUN mkdir -p /sgl-workspace/sglang /root/.cache/huggingface /root/.cache/sglang 
 RUN python3 -c "from torchcodec.decoders import AudioDecoder, VideoDecoder; from importlib.metadata import version; print('TorchCodec audio/video decoders loaded successfully:', version('torchcodec'))"
 
 RUN --mount=type=cache,target=/root/.cache/pip \
-    python3 -m pip install -c /sgl-workspace/constraints.txt \
+    PIP_EXTRA_INDEX_URL='' python3 -m pip install -c /sgl-workspace/constraints.txt \
     blake3==1.0.11 \
     && python3 -c "import blake3; from importlib.metadata import version; print('blake3:', version('blake3'))"
 
@@ -354,7 +384,7 @@ RUN if ! rustc --version || ! cargo --version; then \
     && rustc --version && cargo --version
 
 RUN --mount=type=cache,target=/root/.cache/pip \
-    python3 -m pip install -c /sgl-workspace/constraints.txt \
+    PIP_EXTRA_INDEX_URL='' python3 -m pip install -c /sgl-workspace/constraints.txt \
     pre-commit pytest black isort icdiff uv py-spy pandas matplotlib tabulate
 
 COPY docker/configs/opt/.vimrc /root/.vimrc
