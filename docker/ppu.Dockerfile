@@ -14,8 +14,8 @@ ARG PPU_BASE_IMAGE=pkg.flytiger-eco.com/docker_release/pytorch:sdk2.2.1-2.13.0-u
 # wrapper distributions from all_sail.
 ARG BUILD_TYPE=runtime_common,tracing
 # The nightly workflow resolves these URLs from the selected pypi_tmp batch.
-ARG FLYTIGER_SGLANG_WHL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-11-24-1614/sglang-1.0.0-1g88c64c3f7a2e-cp312-cp312-linux_x86_64.whl
-ARG FLYTIGER_SGLANG_KERNEL_WHL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-11-24-1614/sglang_kernel-0.4.11-1g88c64c3f7a2e-cp310-abi3-linux_x86_64.whl
+ARG FLYTIGER_SGLANG_WHL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-11-30-2356/sglang-1.0.0-1gd969fcf9ac95-cp312-cp312-linux_x86_64.whl
+ARG FLYTIGER_SGLANG_KERNEL_WHL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-11-30-2356/sglang_kernel-0.4.11-1gd969fcf9ac95-cp310-abi3-linux_x86_64.whl
 # Match the community v1.0.0 Python dependency pins.
 ARG TRANSFORMERS_VERSION=5.19.0
 ARG DEEPSEEK_RECIPE_VERSION=0.2.0
@@ -32,7 +32,7 @@ ARG PPU_PACKAGES="\
     cpm-kernels==1.0.11+v0.1.0.ppu2.2.0 \
     cuda-bindings==13.0.0+v0.1.0.ppu2.2.0 \
     cuda-python==13.0.0+v0.1.0.ppu2.2.0 \
-    deep_ep==2.2.1+v0.1.0.ppu2.2.0 \
+    deep_ep==2.2.2+v0.1.0.ppu2.2.1 \
     deep_gemm==1.1.0+v1.1.0.ppu2.2.1 \
     fast-hadamard-transform==1.0.4.post1+v0.1.0.ppu2.2.0 \
     flash_mla==2.1.0+v1.1.0.ppu2.2.1 \
