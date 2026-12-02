@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Build the image with pinned PPU wheels from the repository root:
-# docker build -f docker/ppu.Dockerfile --target runtime -t sglang:ppu .
-# docker build -f docker/ppu.Dockerfile --target framework -t sglang:ppu-dev .
+# docker build -f docker/ppu.Dockerfile --target runtime -t sglang-ppu:release-v1.0.0 .
+# docker build -f docker/ppu.Dockerfile --target framework -t sglang-ppu-dev:release-v1.0.0 .
 #
 # Based on docker/ppu.Dockerfile from v0.5.21, retaining wheel preparation and
 # framework/runtime targets.
@@ -313,10 +313,10 @@ WORKDIR /sgl-workspace/sglang
 # Keep build provenance at the end so metadata changes do not invalidate layers.
 ARG SGLANG_BUILD_COMMIT=unknown
 ARG SGLANG_BUILD_URL=
-ARG SGLANG_IMAGE_TAG=local/sglang:ppu
+ARG SGLANG_IMAGE_TAG=local/sglang-ppu:release-v1.0.0
 ENV SGLANG_BUILD_COMMIT=${SGLANG_BUILD_COMMIT:-unknown} \
     SGLANG_BUILD_URL=${SGLANG_BUILD_URL:-} \
-    SGLANG_IMAGE_TAG=${SGLANG_IMAGE_TAG:-local/sglang:ppu}
+    SGLANG_IMAGE_TAG=${SGLANG_IMAGE_TAG:-local/sglang-ppu:release-v1.0.0}
 LABEL org.opencontainers.image.source="https://github.com/flytiger-eco/sglang-for-sail" \
       org.opencontainers.image.revision="${SGLANG_BUILD_COMMIT}" \
       org.opencontainers.image.version="${SGLANG_IMAGE_TAG}" \

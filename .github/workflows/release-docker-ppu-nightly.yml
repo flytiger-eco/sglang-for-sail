@@ -8,6 +8,7 @@ on:
   push:
     branches:
       - release/v0.5.23
+      - release/v1.0.0
   # Debug aid: build on every push to this feature branch. Remove this trigger
   # once the nightly flow is validated on the default branch.
   workflow_dispatch:
@@ -95,9 +96,9 @@ jobs:
           # Docker tags forbid "/" and some git-allowed chars, so sanitize the
           # branch name (e.g. feat/foo -> feat-foo) before embedding it.
           branch=$(echo "${{ github.ref_name }}" | sed 's|/|-|g; s/[^A-Za-z0-9._-]/-/g')
-          echo "image=ghcr.io/${owner_lc}/sglang-ppu-nightly" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${owner_lc}/sglang-ppu" >> "$GITHUB_OUTPUT"
           echo "tag=${branch}-${date_tag}-cuda${cuda_version}-sdk${sdk_version}-${short_sha}" >> "$GITHUB_OUTPUT"
-          echo "rolling=nightly" >> "$GITHUB_OUTPUT"
+          echo "rolling=release-v1.0.0" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GitHub Packages
         uses: docker/login-action@v3
