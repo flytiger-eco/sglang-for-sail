@@ -1,22 +1,26 @@
 # syntax=docker/dockerfile:1
-# Build the image with pinned PPU wheels from the repository root:
+# Install SGLang/kernel from PPU_PACKAGES by default; source mode builds both wheels in the image.
 # docker build -f docker/ppu.Dockerfile --target runtime -t sglang-ppu:release-v1.0.0 .
+# docker build -f docker/ppu.Dockerfile --build-arg SGLANG_INSTALL_MODE=source -t sglang-ppu-nightly:release-v1.0.0 .
 # docker build -f docker/ppu.Dockerfile --target framework -t sglang-ppu-dev:release-v1.0.0 .
 #
 # Based on docker/ppu.Dockerfile from v0.5.21, retaining wheel preparation and
 # framework/runtime targets.
-# Use CUDA-compatible PPU wheels; do not compile SGLang, AOT kernels or gateway.
+# Use CUDA-compatible PPU wheels; source mode builds SGLang/kernel, while router remains precompiled.
 # NVIDIA-only components and kernels-community CUDA cubins are not installed.
 ARG PPU_BASE_IMAGE=pkg.flytiger-eco.com/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-cuda13.0-py312-20261103
-# The pinned SGLang wheel provides runtime_common/tracing extras; install ray
-# separately for the DeepGEMM tuner.
+# The SGLang wheel provides runtime_common/tracing extras; install ray for the DeepGEMM tuner.
 # Avoid CUDA diffusion dependencies from all and torch-for-sail/triton-for-sail
 # wrapper distributions from all_sail.
 ARG BUILD_TYPE=runtime_common,tracing
-# The nightly workflow resolves these URLs from the selected pypi_tmp batch.
-ARG FLYTIGER_SGLANG_WHL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-11-30-2356/sglang-1.0.0-1gd969fcf9ac95-cp312-cp312-linux_x86_64.whl
-ARG FLYTIGER_SGLANG_KERNEL_WHL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-11-30-2356/sglang_kernel-0.4.11-1gd969fcf9ac95-cp310-abi3-linux_x86_64.whl
-# Match the community v1.0.0 Python dependency pins.
+# packages installs from PPU_PACKAGES; source builds SGLang/kernel from the selected repository and branch.
+ARG SGLANG_INSTALL_MODE=packages
+# Required only in source mode; supplied by the nightly workflow repository variable.
+ARG SGLANG_REPOSITORY=
+ARG SGLANG_REF=release/v1.0.0
+# CI can pin a source commit to keep source, cache and image metadata consistent.
+ARG SGLANG_SOURCE_COMMIT=
+# Match the community v1.0.0 Python dependency pins.# Match the community v1.0.0 Python dependency pins.
 ARG TRANSFORMERS_VERSION=5.19.0
 ARG DEEPSEEK_RECIPE_VERSION=0.2.0
 ARG PIP_DEFAULT_INDEX
@@ -37,6 +41,7 @@ ARG PPU_PACKAGES="\
     fast-hadamard-transform==1.0.4.post1+v0.1.0.ppu2.2.0 \
     flash_mla==2.1.0+v1.1.0.ppu2.2.1 \
     flash_attn==2.8.2+v1.0.0.ppu2.2.1 \
+    flash_attn_3==3.0.0+v1.0.0.ppu2.2.1 \
     flashinfer_python==0.6.18+v0.2.0.ppu2.2.0 \
     mooncake==0.3.12.post1+v0.1.0.ppu2.2.0 \
     msa_for_sail==0.1.1+v0.1.1.ppu2.2.1 \
@@ -44,6 +49,8 @@ ARG PPU_PACKAGES="\
     https://pkg.flytiger-eco.com/artifactory/github_generic/nightly/flytiger-eco/pla/master+4f83c18.ppu2.2.0/pla-1.1.0+4f83c18.cuda13.0.0.ubuntu2404.sdk2.2.0-cp312-cp312-linux_x86_64.whl \
     nvidia-dali-cuda130==1.53.0+v0.1.0.ppu2.2.0 \
     sailify==1.0.0+ppu2.2.1 \
+    https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-02-1855/sglang-1.0.0-1g646722ae8d11-cp312-cp312-linux_x86_64.whl \
+    https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-02-1855/sglang_kernel-0.4.11-1g646722ae8d11-cp310-abi3-linux_x86_64.whl \
     sglang_router==0.3.2+v0.1.0.ppu2.2.0 \
     tilelang==0.1.12+v0.1.0.ppu2.2.0 \
     torch_memory_saver==0.0.9+v0.1.0.ppu2.2.0 \
@@ -52,8 +59,6 @@ ARG PPU_PACKAGES="\
     triton==3.7.1+v0.1.0.ppu2.2.0"
 # The base image provides torch/torchvision; only add torchaudio.
 ARG PPU_TORCH_PACKAGES="torchaudio==2.11.0+v0.1.0.ppu2.2.0"
-# Download the large FA3 wheel directly instead of through its wrapper sdist.
-ARG FLASH_ATTN_3_WHEEL_URL=https://pkg.flytiger-eco.com/artifactory/pypi_generic/flash_attn_3/3.0.0+v1.0.0.ppu2.2.1/flash_attn_3-3.0.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl
 
 FROM ${PPU_BASE_IMAGE} AS base
 
@@ -158,7 +163,7 @@ RUN curl --fail --location --retry 3 --connect-timeout 30 \
     && make install
 
 ########################################################
-# STAGE 1: Prepare PPU dependency and precompiled SGLang/kernel/router wheels
+# STAGE 1: Prepare PPU dependencies and SGLang/kernel wheels; router remains precompiled
 ########################################################
 FROM base AS ppu_wheels_builder
 
@@ -166,18 +171,27 @@ ARG PPU_PIP_INDEX
 ARG MAX_JOBS
 ARG PPU_PACKAGES
 ARG PPU_TORCH_PACKAGES
-ARG FLYTIGER_SGLANG_WHL_URL
-ARG FLYTIGER_SGLANG_KERNEL_WHL_URL
-ARG FLASH_ATTN_3_WHEEL_URL
+ARG SGLANG_INSTALL_MODE
 
 WORKDIR /build
+
+RUN case "${SGLANG_INSTALL_MODE}" in \
+        packages|source) ;; \
+        *) echo "SGLANG_INSTALL_MODE must be packages or source" >&2; exit 1 ;; \
+    esac
 
 # Process packages individually to identify failures. Some PPU sdists use
 # os.rename to move prebuilt wheels; disable pip cache to keep temporary files
 # and output on the same filesystem and avoid EXDEV.
 RUN source "${PPU_SDK}/envsetup.sh" ppu \
     && mkdir -p /wheels \
-    && for spec in ${PPU_PACKAGES} ${PPU_TORCH_PACKAGES} ${FLYTIGER_SGLANG_WHL_URL} ${FLYTIGER_SGLANG_KERNEL_WHL_URL} ${FLASH_ATTN_3_WHEEL_URL}; do \
+    && for spec in ${PPU_PACKAGES} ${PPU_TORCH_PACKAGES}; do \
+        if [ "${SGLANG_INSTALL_MODE}" = source ]; then \
+            case "${spec,,}" in \
+                sglang|sglang[=\<\>!~\[]*|*/sglang-*.whl) continue ;; \
+                sglang[-_.]kernel|sglang[-_.]kernel[=\<\>!~\[]*|*/sglang[-_]kernel-*.whl) continue ;; \
+            esac; \
+        fi; \
         echo "==> Building ${spec}" \
         && MAX_JOBS=${MAX_JOBS} python3 -m pip wheel \
             --no-cache-dir --no-deps --no-build-isolation \
@@ -185,6 +199,51 @@ RUN source "${PPU_SDK}/envsetup.sh" ppu \
         || exit 1; \
     done \
     && ls -l /wheels
+
+ARG SGLANG_REPOSITORY
+ARG SGLANG_REF
+ARG SGLANG_SOURCE_COMMIT
+
+# Use the platform pyproject to avoid NVIDIA-only dependencies or replacing platform Torch.
+# Consume the source commit in a separate layer to preserve other PPU wheel caches.
+# Reuse preinstalled Rust; updating lower-layer toolchains can fail with EXDEV on OverlayFS.
+RUN if [ "${SGLANG_INSTALL_MODE}" = source ]; then \
+        test -n "${SGLANG_REPOSITORY}" || { echo "SGLANG_REPOSITORY is required for source mode" >&2; exit 1; } \
+        && git clone --branch "${SGLANG_REF}" --single-branch \
+            "${SGLANG_REPOSITORY}" /build/sglang \
+        && if [ -n "${SGLANG_SOURCE_COMMIT}" ]; then \
+            git -C /build/sglang fetch origin "${SGLANG_SOURCE_COMMIT}" \
+            && git -C /build/sglang checkout --detach "${SGLANG_SOURCE_COMMIT}"; \
+        fi \
+        && git -C /build/sglang submodule update --init --recursive \
+        && git -C /build/sglang rev-parse HEAD \
+        && export PATH="/root/.cargo/bin:${PATH}" \
+        && if ! rustc --version || ! cargo --version; then \
+            curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.rustup.rs \
+                | sh -s -- -y --no-modify-path --profile minimal --no-update-default-toolchain; \
+        fi \
+        && rustc --version && cargo --version \
+        && cp /build/sglang/python/pyproject_other.toml /build/sglang/python/pyproject.toml \
+        && cp /build/sglang/README.md /build/sglang/LICENSE /build/sglang/python/ \
+        && MAX_JOBS=${MAX_JOBS} CARGO_BUILD_JOBS=${MAX_JOBS} python3 -m pip wheel \
+            --no-cache-dir --no-deps --no-build-isolation \
+            --wheel-dir /wheels /build/sglang/python \
+        || exit 1; \
+    fi
+
+# Reuse the release workflow's CUDA-compatible AOT conversion for the same source checkout.
+# Preserve directory depth for the converter's default path initialization.
+COPY scripts/cudafy_sail_sglang.py /build/scripts/cudafy_sail_sglang.py
+RUN if [ "${SGLANG_INSTALL_MODE}" = source ]; then \
+        cd /build/sglang/python/sglang/kernels/aot \
+        && test -f setup_sail.py \
+        && python3 /build/scripts/cudafy_sail_sglang.py --file setup_sail.py \
+        && cp pyproject_sail.toml pyproject.toml \
+        && MAX_JOBS=${MAX_JOBS} python3 setup_sail.py bdist_wheel --dist-dir /wheels \
+        && set -- /wheels/sglang_kernel-*.whl \
+        && test "$#" -eq 1 && test -f "$1" \
+        || exit 1; \
+    fi
 
 # Wrapper sdists such as mooncake may produce wheel filenames that differ from
 # their .dist-info project names. Normalize filenames using actual metadata;
@@ -227,7 +286,7 @@ names = {"torch", "torchvision", "torchaudio"} | set(Path("/sgl-workspace/ppu_re
 print("\n".join(f"{n}=={version(n)}" for n in sorted(names)))' > /sgl-workspace/ppu_constraints.txt \
     && cat /sgl-workspace/ppu_constraints.txt
 
-# Resolve extras from the actual SGLang wheel, never a local source stub.
+# Resolve extras from the selected SGLang wheel using the same dependency installation flow.
 # Keep all PPU wheels available to the resolver to prevent index replacement.
 RUN --mount=type=cache,target=/root/.cache/pip \
     --mount=type=cache,target=/root/.cache/uv \
@@ -251,7 +310,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     && python3 -m pip list --format=freeze > /sgl-workspace/constraints.txt
 
 ########################################################
-# STAGE 3: Verify the wheel installation without source or Rust builds
+# STAGE 3: Verify the wheel installation for the selected mode
 ########################################################
 FROM ppu_deps AS sglang_install
 
@@ -264,7 +323,7 @@ WORKDIR /sgl-workspace
 RUN mkdir -p /sgl-workspace/sglang /root/.cache/huggingface /root/.cache/sglang \
     && python3 -c "import sglang, sglang_router, torch, deepseek_recipe; from importlib.metadata import version; assert version('transformers') == '${TRANSFORMERS_VERSION}'; assert version('deepseek-recipe') == '${DEEPSEEK_RECIPE_VERSION}'; print('sglang:', sglang.__version__, 'sglang-kernel:', version('sglang-kernel'), 'sglang-router:', version('sglang-router'), 'torch:', torch.__version__, 'transformers:', version('transformers'), 'deepseek-recipe:', version('deepseek-recipe'))"
 
-RUN python3 -c "from torchcodec.decoders import AudioDecoder, VideoDecoder; from importlib.metadata import version; print('TorchCodec 音视频解码器加载成功:', version('torchcodec'))"
+RUN python3 -c "from torchcodec.decoders import AudioDecoder, VideoDecoder; from importlib.metadata import version; print('TorchCodec audio/video decoders loaded successfully:', version('torchcodec'))"
 
 RUN --mount=type=cache,target=/root/.cache/pip \
     python3 -m pip install -c /sgl-workspace/constraints.txt \
@@ -289,8 +348,11 @@ RUN --mount=type=cache,target=/var/cache/apt,id=ppu-framework-apt \
     && apt-get clean
 
 ENV PATH="/root/.cargo/bin:${PATH}"
-RUN curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.rustup.rs \
-        | sh -s -- -y --no-modify-path --profile minimal \
+# Do not upgrade the base image's Rust toolchain in place.
+RUN if ! rustc --version || ! cargo --version; then \
+        curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --no-modify-path --profile minimal --no-update-default-toolchain; \
+    fi \
     && rustc --version && cargo --version
 
 RUN --mount=type=cache,target=/root/.cache/pip \
