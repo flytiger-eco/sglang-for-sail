@@ -214,6 +214,268 @@ class TestRetainedBootstrapOverlap(CustomTestCase):
         with self.assertRaises(AssertionError):
             self.queue.finalize_bootstrap(self.req)
 
+    def _park_retained_request(self):
+        parked = NS(**vars(self.req))
+        parked.rid = "completed-retained"
+        parked.inflight_middle_chunks = 0
+        parked.metadata_buffer_index = 7
+        parked.kv = NS(holds_kv=True, holds_mamba=True)
+        self.scheduler.disagg_prefill_inflight_queue = [parked]
+        self.queue.retained_bootstrap_max_requests = 2
+        return parked
+
+    def test_retained_request_limit_is_one_or_two(self):
+        for limit in (1, 2):
+            with prefill.envs.SGLANG_DISAGG_RETAINED_BOOTSTRAP_MAX_REQUESTS.override(
+                limit
+            ):
+                self.assertEqual(prefill._get_retained_bootstrap_max_requests(), limit)
+        for limit in (-1, 0, 3):
+            with (
+                self.subTest(limit=limit),
+                prefill.envs.SGLANG_DISAGG_RETAINED_BOOTSTRAP_MAX_REQUESTS.override(
+                    limit
+                ),
+                self.assertRaises(ValueError),
+            ):
+                prefill._get_retained_bootstrap_max_requests()
+
+    def test_second_parked_request_requires_explicit_limit_two(self):
+        self._park_retained_request()
+        self.queue.retained_bootstrap_max_requests = 1
+        self.assertFalse(self.queue.can_retain_bootstrap(self.req))
+        self.queue.retained_bootstrap_max_requests = 2
+        self.assertTrue(self.queue.can_retain_bootstrap(self.req))
+        self.queue.retained_bootstrap_max_requests = 3
+        self.assertFalse(self.queue.can_retain_bootstrap(self.req))
+
+    def test_third_request_is_not_admitted(self):
+        parked = self._park_retained_request()
+        second = NS(**vars(parked))
+        second.rid = "second-completed-retained"
+        self.scheduler.disagg_prefill_inflight_queue.append(second)
+        self.assertFalse(self.queue.can_retain_bootstrap(self.req))
+
+    def test_limit_two_still_adds_only_one_request_per_poll(self):
+        self._park_retained_request()
+        other = self._setup_bootstrap_poll()
+        admitted = self._pop_pending()
+        self.assertEqual(admitted, [self.req])
+        self.assertEqual(self.queue.queue, [other])
+        self.scheduler.waiting_queue.extend(admitted)
+        self.assertEqual(self._pop_pending(), [])
+
+    def test_second_request_does_not_bypass_active_compute(self):
+        self._park_retained_request()
+        for field, value in (
+            ("waiting_queue", [self.req]),
+            ("chunked_req", self.req),
+            ("running_batch", NS(reqs=[self.req])),
+            ("last_batch", NS(reqs=[self.req])),
+            ("result_queue", [object()]),
+        ):
+            with self.subTest(field=field):
+                old = getattr(self.scheduler, field, None)
+                setattr(self.scheduler, field, value)
+                self.assertFalse(self.queue.can_retain_bootstrap(self.req))
+                setattr(self.scheduler, field, old)
+
+    def test_only_completed_owned_pending_retained_request_qualifies(self):
+        parked = self._park_retained_request()
+        for field, value in (
+            ("retain_bootstrap_kv", False),
+            ("pending_bootstrap", False),
+            ("is_retracted", True),
+            ("inflight_middle_chunks", 1),
+            ("metadata_buffer_index", -1),
+            ("kv", NS(holds_kv=False, holds_mamba=False)),
+        ):
+            with self.subTest(field=field):
+                old = getattr(parked, field)
+                setattr(parked, field, value)
+                self.assertFalse(self.queue.can_retain_bootstrap(self.req))
+                setattr(parked, field, old)
+        with patch.object(prefill, "is_aborted", return_value=True):
+            self.assertFalse(self.queue.can_retain_bootstrap(self.req))
+
+    def test_same_request_cannot_occupy_both_positions(self):
+        parked = self._park_retained_request()
+        self.assertFalse(self.queue.can_retain_bootstrap(parked))
+        self.req.rid = parked.rid
+        self.assertFalse(self.queue.can_retain_bootstrap(self.req))
+
+    def test_second_request_keeps_full_resource_headroom(self):
+        self._park_retained_request()
+        for getter, unavailable in (
+            (self.allocator.available_size, 347),
+            (self.allocator.mamba_allocator.schedulable_available_size, 1),
+            (self.scheduler.req_to_token_pool.available_size, 1),
+        ):
+            old = getter.return_value
+            getter.return_value = unavailable
+            self.assertFalse(self.queue.can_retain_bootstrap(self.req))
+            getter.return_value = old
+        self.assertTrue(self.queue.can_retain_bootstrap(self.req))
+
+    def test_second_metadata_failure_does_not_consume_admission(self):
+        self._park_retained_request()
+        other = self._setup_bootstrap_poll()
+        self.queue.ensure_metadata_buffer.side_effect = [False, True]
+        self.assertEqual(self._pop_pending(), [other])
+        self.assertEqual(self.queue.queue, [self.req])
+        self.assertEqual(self.req.prefill_attempt_count, 0)
+
+    def test_cancelled_second_waiter_releases_metadata_and_capacity(self):
+        self._park_retained_request()
+        other = self._setup_bootstrap_poll()
+        self.scheduler.waiting_queue.extend(self._pop_pending())
+        self.req.metadata_buffer_index = 8
+        self.req.kv = NS(holds_kv=False, holds_mamba=False)
+        self.scheduler.clear_pending_chunk_send = Mock()
+        self.scheduler.req_to_metadata_buffer_idx_allocator = Mock()
+        release = prefill.SchedulerDisaggregationPrefillMixin.release_aborted_prefill_waiting_req
+        release(self.scheduler, self.req)
+        self.req.disagg_kv_sender.abort.assert_called_once()
+        self.scheduler.req_to_metadata_buffer_idx_allocator.free.assert_called_once_with(
+            8
+        )
+        self.assertEqual(self.req.metadata_buffer_index, -1)
+        self.assertFalse(self.req.pending_bootstrap)
+        self.scheduler.waiting_queue.clear()
+        self.assertEqual(self._pop_pending(), [other])
+
+    def test_terminal_inflight_cleanup_leaves_no_persistent_guard(self):
+        parked = self._park_retained_request()
+        self.assertTrue(self.queue.can_retain_bootstrap(self.req))
+        # Terminal cleanup removes the queue member and releases its ownership.
+        self.scheduler.disagg_prefill_inflight_queue.clear()
+        parked.pending_bootstrap = False
+        parked.metadata_buffer_index = -1
+        parked.kv.holds_kv = parked.kv.holds_mamba = False
+        self.assertTrue(self.queue.can_retain_bootstrap(self.req))
+
+    def _configure_inflight_cleanup(self, parked):
+        parked.disagg_kv_sender = Mock(kv_mgr=None)
+        parked.disagg_kv_sender.pop_decode_prefix_len.return_value = 64
+        parked.time_stats = Mock()
+        parked.time_stats.compute_and_observe_kv_transfer_metrics.return_value = {}
+        parked.bootstrap_room = 123
+        parked.cache_request_handle = object()
+        parked.return_logprob = False
+        parked.return_routed_experts = False
+        self.scheduler.disagg_prefill_bootstrap_queue = self.queue
+        self.scheduler.attn_cp_cpu_group = None
+        self.scheduler.attn_tp_cpu_group = None
+        self.scheduler.req_to_metadata_buffer_idx_allocator = Mock()
+        self.scheduler.clear_pending_chunk_send = Mock()
+        self.scheduler.output_streamer = Mock()
+        self.scheduler.metrics_reporter = NS(enable_metrics=False)
+        self.scheduler.tree_cache.finish = Mock()
+        self.scheduler.checkpoint_disagg_prefill = Mock()
+        self.scheduler.send_kv_chunk = Mock()
+        mixin = prefill.SchedulerDisaggregationPrefillMixin
+        self.scheduler.handle_pending_bootstrap = lambda req, poll: (
+            mixin.handle_pending_bootstrap(self.scheduler, req, poll)
+        )
+        self.scheduler.handle_bootstrap_failure = lambda req: (
+            mixin.handle_bootstrap_failure(self.scheduler, req)
+        )
+        return mixin.process_disagg_prefill_inflight_queue
+
+    def test_parked_failure_or_cancel_releases_ownership_and_capacity(self):
+        for cancelled in (False, True):
+            with self.subTest(cancelled=cancelled):
+                parked = self._park_retained_request()
+                poll = self._configure_inflight_cleanup(parked)
+                with (
+                    patch.object(prefill, "get_parallel", return_value=NS(tp_rank=0)),
+                    patch.object(
+                        prefill, "is_transfer_cancelled", return_value=cancelled
+                    ),
+                    patch.object(prefill, "prepare_abort") as abort,
+                    patch.object(prefill, "release_kv_cache") as release,
+                    patch.object(
+                        prefill,
+                        "poll_and_all_reduce_attn_cp_tp_group",
+                        return_value=[KVPoll.Failed],
+                    ),
+                ):
+                    poll(self.scheduler)
+                release.assert_called_once_with(
+                    parked, self.scheduler.tree_cache, checkpoint=False
+                )
+                self.scheduler.req_to_metadata_buffer_idx_allocator.free.assert_called_once_with(
+                    7
+                )
+                self.assertEqual(parked.metadata_buffer_index, -1)
+                self.assertFalse(parked.pending_bootstrap)
+                self.assertEqual(self.scheduler.disagg_prefill_inflight_queue, [])
+                self.assertEqual(
+                    abort.call_args.kwargs["status_code"], None if cancelled else 500
+                )
+                self.assertTrue(self.queue.can_retain_bootstrap(self.req))
+
+    def test_parked_request_keeps_resources_until_real_transfer_success(self):
+        parked = self._park_retained_request()
+        poll = self._configure_inflight_cleanup(parked)
+        with (
+            patch.object(prefill, "release_kv_cache") as release,
+            patch.object(
+                prefill,
+                "get_disagg",
+                return_value=NS(
+                    optimistic_prefill_attempts=0,
+                    disaggregation_decode_allocation_policy="max",
+                ),
+            ),
+            patch.object(
+                prefill,
+                "poll_and_all_reduce_attn_cp_tp_group",
+                side_effect=[
+                    [KVPoll.Bootstrapping],
+                    [KVPoll.WaitingForInput],
+                    [KVPoll.Success],
+                ],
+            ),
+        ):
+            poll(self.scheduler)
+            self.assertTrue(parked.pending_bootstrap)
+            self.scheduler.send_kv_chunk.assert_not_called()
+            release.assert_not_called()
+            poll(self.scheduler)
+            self.assertFalse(parked.pending_bootstrap)
+            self.scheduler.send_kv_chunk.assert_called_once_with(
+                parked, last_chunk=True
+            )
+            release.assert_not_called()
+            self.assertFalse(self.queue.can_retain_bootstrap(self.req))
+            self.assertEqual(poll(self.scheduler), [parked])
+        release.assert_called_once_with(
+            parked, self.scheduler.tree_cache, checkpoint=True
+        )
+        self.scheduler.req_to_metadata_buffer_idx_allocator.free.assert_called_once_with(
+            7
+        )
+        self.assertEqual(self.scheduler.disagg_prefill_inflight_queue, [])
+        self.assertTrue(self.queue.can_retain_bootstrap(self.req))
+
+    def test_ready_request_bypasses_no_new_gate(self):
+        parked = self._park_retained_request()
+        second = NS(**vars(parked))
+        second.rid = "second-completed-retained"
+        self.scheduler.disagg_prefill_inflight_queue.append(second)
+        self._setup_bootstrap_poll()
+        self.queue.queue = [self.req]
+        self.req.retain_bootstrap_kv = False
+        self.queue.finalize_bootstrap = Mock(return_value=True)
+        with patch.object(
+            prefill,
+            "poll_and_all_reduce_attn_cp_tp_group",
+            return_value=[KVPoll.WaitingForInput],
+        ):
+            self.assertEqual(self.queue.pop_bootstrapped(), [self.req])
+        self.queue.finalize_bootstrap.assert_called_once_with(self.req)
+
 
 if __name__ == "__main__":
     unittest.main()

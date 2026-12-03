@@ -483,6 +483,9 @@ class Envs:
     # Idle-only bootstrap overlap that retains request-owned KV/Mamba state.
     # Unlike optimistic retries, it never releases/recomputes a pending request.
     SGLANG_DISAGG_RETAINED_BOOTSTRAP_OVERLAP = EnvBool(False)
+    # Opt-in capacity for retained overlap; 2 only adds a request behind a
+    # completed retained prefill still waiting for bootstrap. Keep 1 by default.
+    SGLANG_DISAGG_RETAINED_BOOTSTRAP_MAX_REQUESTS = EnvInt(1)
     SGLANG_TEST_SCRIPTED_RUNTIME = EnvBool(False)
     SGLANG_TEST_SCRIPTED_RUNTIME_IPC_ADDR = EnvStr(None)
     SGLANG_TEST_SCRIPTED_RUNTIME_OUT_OF_BAND_ERROR_PATH = EnvStr(None)
