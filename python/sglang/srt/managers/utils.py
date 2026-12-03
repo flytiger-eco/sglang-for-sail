@@ -3,7 +3,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, List, Optional, Union
 
 import msgspec
@@ -149,6 +149,11 @@ class GenerationBatchResult:
     auxiliary_host_output: Optional[HostAuxiliaryOutput] = None
     # All final prompts had KV submitted by an early-staging sender.
     early_staging_sent: bool = False
+    # The staged tail's readback completed on every rank before result dispatch.
+    # sail has no async host-copy worker, so copy_done is always a device event.
+    early_staging_synchronized_copy: Optional[torch.cuda.Event] = field(
+        default=None, init=False, repr=False, compare=False
+    )
     # Unsent terminal rows whose only outstanding eligibility check is bootstrap.
     early_staging_pending_rows: tuple[int, ...] = ()
     # Early staging can still be reading these batch rows when the result retires.
