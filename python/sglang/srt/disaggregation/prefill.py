@@ -1090,21 +1090,29 @@ class SchedulerDisaggregationPrefillMixin:
                         and self._can_publish_before_next_prefill(
                             previous, batch, batch_result_completion_status
                         )
-                        and result.copy_done is not None
-                        and result.delay_sample_func is None
-                        and (
-                            result.early_staging_sent
-                            or self._record_early_staging_result(previous, result)
-                        )
                     ):
-                        self.result_queue.popleft()
-                        self.process_batch_result(previous, result)
+                        copy_ready = self._query_disagg_prefill_result_copy(
+                            result, batch_result_completion_status
+                        )
+                        # Regular overlap can submit complete KV grids behind
+                        # their producer event while the host copy is pending.
                         if (
-                            len(self.disagg_prefill_inflight_queue)
-                            > inflight_before_result
+                            result.early_staging_pending_rows
+                            and copy_ready is not None
                         ):
-                            self.process_disagg_prefill_inflight_queue()
-                        published_early = True
+                            self._record_early_staging_result(previous, result)
+                        if copy_ready and result.early_staging_sent:
+                            self.result_queue.popleft()
+                            self.process_batch_result(previous, result)
+                            # An optimistic request can finish before its room
+                            # is bound. Let the ordinary rank-coordinated poll
+                            # submit its final chunk if bootstrap is ready now.
+                            if (
+                                len(self.disagg_prefill_inflight_queue)
+                                > inflight_before_result
+                            ):
+                                self.process_disagg_prefill_inflight_queue()
+                            published_early = True
                 batch_result = self._run_prefill_batch_with_load(batch)
                 self._apply_war_barrier()
                 if early_staging and batch.forward_mode.is_extend():
@@ -1132,6 +1140,44 @@ class SchedulerDisaggregationPrefillMixin:
 
             # Update last_batch
             self.last_batch = batch
+
+    def is_disagg_prefill_batch_result_ready(
+        self: Scheduler,
+        batch_result: GenerationBatchResult,
+        batch_result_completion_status: torch.Tensor,
+    ) -> bool:
+        ready = self._query_disagg_prefill_result_copy(
+            batch_result, batch_result_completion_status
+        )
+        if ready is None:
+            raise RuntimeError("Prefill result copy must be submitted before polling")
+        return ready
+
+    def _query_disagg_prefill_result_copy(
+        self: Scheduler,
+        batch_result: GenerationBatchResult,
+        batch_result_completion_status: torch.Tensor,
+    ) -> Optional[bool]:
+        """Return None if any rank has yet to submit its copy."""
+        # 0: sampling/copy has not been submitted, so polling cannot make progress.
+        state = 0
+        if (
+            batch_result.copy_done is not None
+            and batch_result.delay_sample_func is None
+        ):
+            # 1: copy unfinished; 2: copy finished locally.
+            state = 2 if batch_result.copy_done.query() else 1
+        if self.tp_size > 1:
+            batch_result_completion_status.fill_(state)
+            torch.distributed.all_reduce(
+                batch_result_completion_status,
+                op=torch.distributed.ReduceOp.MIN,
+                group=self.tp_cpu_group,
+            )
+            state = batch_result_completion_status.item()
+        if state == 0:
+            return None
+        return state == 2
 
     def prepare_disagg_transfer_indices(
         self: Scheduler, batch: ScheduleBatch, result: GenerationBatchResult
