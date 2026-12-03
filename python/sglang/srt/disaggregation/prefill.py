@@ -44,6 +44,8 @@ from sglang.srt.disaggregation.common.staging_buffer import (
     compute_grid_segments,
     staging_grid_tokens,
 )
+from sglang.srt.disaggregation.diagnostics import failure_counter, log_admission
+from sglang.srt.disaggregation.fake.conn import FakeKVSender
 from sglang.srt.disaggregation.utils import (
     FAKE_BOOTSTRAP_HOST,
     DisaggregationMode,
@@ -74,6 +76,7 @@ from sglang.srt.managers.schedule_batch import (
     Req,
     ScheduleBatch,
 )
+from sglang.srt.managers.schedule_policy import CacheAgnosticPolicy
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import (
     kv_to_page_indices,
@@ -545,10 +548,12 @@ class PrefillBootstrapQueue:
         """Initialize the sender after bootstrap completes.
         Returns False if no metadata buffer is available (non-terminal)."""
         assert req.pending_bootstrap, "finalize_bootstrap is not idempotent"
+        # The peer is ready even when the local metadata pool is full.
+        req.time_stats.set_bootstrap_done_time()
         if not self.ensure_metadata_buffer(req):
+            log_admission(self.scheduler, req, "p_ready_no_metadata")
             return False
 
-        req.time_stats.set_bootstrap_done_time()
         decode_prefix_len = req.disagg_kv_sender.pop_decode_prefix_len()
         req.start_send_idx = decode_prefix_len
         # Base of the staging chunk grid (suffix-relative send coordinates).
@@ -556,6 +561,7 @@ class PrefillBootstrapQueue:
         num_pages = self._num_pages_to_send(req, decode_prefix_len)
         req.disagg_kv_sender.init(num_pages, req.metadata_buffer_index)
         req.pending_bootstrap = False
+        log_admission(self.scheduler, req, "p_sender_ready")
         return True
 
     def _num_pages_to_send(self, req: Req, decode_prefix_len: int) -> int:
@@ -575,6 +581,7 @@ class PrefillBootstrapQueue:
         if not self.create_sender(req, num_kv_heads):
             return
         self.queue.append(req)
+        log_admission(self.scheduler, req, "p_bootstrap_enter")
 
     def extend(self, reqs: List[Req], num_kv_heads: int) -> None:
         for req in reqs:
@@ -596,6 +603,17 @@ class PrefillBootstrapQueue:
         """
         req.sampling_params.max_new_tokens = 1
 
+    def can_prefill_before_bootstrap(self, req: Req) -> bool:
+        """Check eligibility; pause and metadata admission stay in the shared queue."""
+        return (
+            self.bootstrap_overlap
+            or req.prefill_attempt_count < get_disagg().optimistic_prefill_attempts
+        ) and not (
+            _uses_write_through_cache(self.scheduler.tree_cache)
+            and req.swa_branching_seqlen is not None
+            and req.swa_branching_seqlen > req.kv.cache_protected_len
+        )
+
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def pop_bootstrapped(
         self,
@@ -611,13 +629,8 @@ class PrefillBootstrapQueue:
         pp_bad_rids: RIDs that PP consensus determined as Failed.
         """
 
-        bootstrapped_reqs = []
-        failed_reqs = []
-        indices_to_remove = set()
-        # Admission is published to scheduler.waiting_queue after this poll.
-        # Keep the one-request limit local to the poll; retaining a Req here
-        # would leave a stale guard when a queued request is cancelled.
-        retained_admitted = False
+        admitted = set()
+        failed = set()
 
         if len(self.queue) == 0:
             if return_failed_reqs is False:
@@ -649,66 +662,61 @@ class PrefillBootstrapQueue:
                 self.scheduler.attn_tp_cpu_group,
             )
 
+        # A pending peer must not take the last metadata slot from a ready peer
+        # in the same collective poll. Preserve queue order within each group.
+        pending_indices = []
         for i, (req, poll) in enumerate(zip(self.queue, polls)):
             if poll is None:
                 continue
 
             if poll == KVPoll.Failed:
                 self.scheduler.handle_bootstrap_failure(req)
-                indices_to_remove.add(i)
-                failed_reqs.append(req)
-            elif poll == KVPoll.Bootstrapping:
-                retained = not retained_admitted and self.can_retain_bootstrap(req)
-                if (
-                    (
-                        retained
-                        or self.bootstrap_overlap
-                        or req.prefill_attempt_count
-                        < get_disagg().optimistic_prefill_attempts
-                    )
-                    and not req.is_retracted  # engine paused
-                    and not (
-                        _uses_write_through_cache(self.scheduler.tree_cache)
-                        and req.swa_branching_seqlen is not None
-                        and req.swa_branching_seqlen > req.kv.cache_protected_len
-                    )
-                ):
-                    if not self.ensure_metadata_buffer(req):
-                        continue  # no more metadata buffer
-                    if retained:
-                        req.retain_bootstrap_kv = True
-                        retained_admitted = True
-                        logger.info(
-                            "Retained bootstrap overlap admitted rid=%s", req.rid
-                        )
-                    if retained or not self.bootstrap_overlap:
-                        req.prefill_attempt_count += 1
-                    bootstrapped_reqs.append(req)
-                    indices_to_remove.add(i)
-                    req.time_stats.set_wait_queue_entry_time()
-                    req.arrival_processed_tokens = (
-                        self.scheduler.processed_tokens_counter
-                    )
-            elif poll == KVPoll.WaitingForInput:
-                if should_force_retry(req):  # skip checking for testing
-                    if not self.ensure_metadata_buffer(req):
-                        continue  # no more metadata buffer
-                    req.prefill_attempt_count += 1
-                elif not self.finalize_bootstrap(req):
-                    continue
-                bootstrapped_reqs.append(req)
-                indices_to_remove.add(i)
-                req.time_stats.set_wait_queue_entry_time()
-                req.arrival_processed_tokens = self.scheduler.processed_tokens_counter
-            else:
+                failed.add(i)
+                continue
+            if poll == KVPoll.Bootstrapping:
+                pending_indices.append(i)
+                continue
+            if poll != KVPoll.WaitingForInput:
                 raise RuntimeError(
                     f"Unexpected poll state {poll} for req {req.rid} in pop_bootstrapped"
                 )
+            if should_force_retry(req):
+                if not self.ensure_metadata_buffer(req):
+                    continue
+                req.prefill_attempt_count += 1
+            elif not self.finalize_bootstrap(req):
+                continue
+            admitted.add(i)
 
-        self.queue = [
-            entry for i, entry in enumerate(self.queue) if i not in indices_to_remove
-        ]
+        for i in pending_indices:
+            req = self.queue[i]
+            if req.is_retracted:
+                continue
+            retained = not admitted and self.can_retain_bootstrap(req)
+            if not retained and not self.can_prefill_before_bootstrap(req):
+                continue
+            if not self.ensure_metadata_buffer(req):
+                continue
+            if retained:
+                req.retain_bootstrap_kv = True
+                logger.info("Retained bootstrap overlap admitted rid=%s", req.rid)
+            req.prefill_attempt_count += 1
+            admitted.add(i)
 
+        bootstrapped_reqs = []
+        failed_reqs = []
+        remaining = []
+        for i, req in enumerate(self.queue):
+            if i in admitted:
+                req.time_stats.set_wait_queue_entry_time()
+                req.arrival_processed_tokens = self.scheduler.processed_tokens_counter
+                bootstrapped_reqs.append(req)
+                log_admission(self.scheduler, req, "p_waiting_enter")
+            elif i in failed:
+                failed_reqs.append(req)
+            else:
+                remaining.append(req)
+        self.queue = remaining
         if return_failed_reqs is False:
             return bootstrapped_reqs
         else:
@@ -795,6 +803,19 @@ class SchedulerDisaggregationPrefillMixin:
             self.waiting_queue = [
                 req for req in self.waiting_queue if req not in failed
             ]
+
+    def disagg_prefill_admission_order(self: Scheduler) -> List[Req]:
+        queue = self.waiting_queue
+        if (
+            self.policy.policy == CacheAgnosticPolicy.FCFS
+            and not self.enable_priority_scheduling
+            and len(queue) > 1
+            and any(req.pending_bootstrap for req in queue)
+        ):
+            # Only this admission pass prefers ready peers. A skipped request
+            # keeps its FCFS position when its peer is ready on the next pass.
+            return sorted(queue, key=lambda req: req.pending_bootstrap)
+        return queue
 
     def has_bootstrapped_waiting_req(self: Scheduler) -> bool:
         return any(
