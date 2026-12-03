@@ -456,7 +456,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         node_id: NodeIdx_,
         prefix_len: usize,
         total_prefix_len: usize,
-        value_slice: Tensor,
+        value: Tensor,
         params: &InsertParams<'_, K>,
         result: &mut InsertResult,
         cache_actions: &mut Vec<CacheAction>,
@@ -482,7 +482,8 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         );
 
         if swa_evicted_seqlen <= total_prefix_len {
-            // Branch 1: entire value_slice is within SWA window — recover
+            // Branch 1: the entire node is within the SWA window — recover.
+            let value_slice = value.narrow(0, total_prefix_len as i64, prefix_len as i64);
             result.record_adopted_range(SWA, total_prefix_len, total_prefix_len + prefix_len);
             if node.device_lock_ref(FULL) > 0 {
                 cache_actions.push(CacheAction::RecoverSwaWithLockedFull {
@@ -502,7 +503,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             });
             0
         } else if swa_evicted_seqlen < total_prefix_len + prefix_len {
-            // Branch 2: value_slice[start_idx:] is within SWA window — partial recover
+            // Branch 2: only the node's suffix is within the SWA window.
             let start_idx = swa_evicted_seqlen - total_prefix_len;
             result.record_adopted_range(SWA, swa_evicted_seqlen, total_prefix_len + prefix_len);
             let node_ext_id = node.id;
@@ -515,7 +516,11 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             if let Some(action) = action {
                 cache_actions.push(action);
             }
-            let new_full = value_slice.narrow(0, start_idx as i64, (prefix_len - start_idx) as i64);
+            let new_full = value.narrow(
+                0,
+                (total_prefix_len + start_idx) as i64,
+                (prefix_len - start_idx) as i64,
+            );
             if is_locked {
                 cache_actions.push(CacheAction::RecoverSwaWithLockedFull {
                     node_id: node_ext_id,
@@ -535,7 +540,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             });
             start_idx
         } else {
-            // Branch 3: entire value_slice is outside SWA window — not consumed
+            // Branch 3: the entire node is outside the SWA window — not consumed.
             prefix_len
         }
     }

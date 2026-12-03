@@ -440,7 +440,7 @@ class SWAComponent(TreeComponent):
         node: UnifiedTreeNode,
         prefix_len: int,
         total_prefix_len: int,
-        value_slice: torch.Tensor,
+        value: torch.Tensor,
         params: InsertParams,
         result: InsertResult,
         cache_actions: list[CacheAction | ComponentAction],
@@ -467,9 +467,7 @@ class SWAComponent(TreeComponent):
             result.record_adopted_range(self.component_type, live_start, end)
             self._recover_from_incoming(
                 node=fragment,
-                incoming_full=value_slice[
-                    live_start - total_prefix_len : end - total_prefix_len
-                ],
+                incoming_full=value[live_start:end],
                 start=live_start,
                 end=end,
                 result=result,

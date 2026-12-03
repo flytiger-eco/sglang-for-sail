@@ -87,7 +87,8 @@ def _load_rows(offloaded, rows, *, pinned=True):
     pointer = offloaded.weight.data_ptr()
     offloaded.weight_loader(offloaded.weight, rows)
     assert offloaded.weight.data_ptr() == pointer
-    assert offloaded.weight.is_pinned() == pinned
+    # Empty ranks have no allocation for PyTorch to register as pinned.
+    assert offloaded.weight.numel() == 0 or offloaded.weight.is_pinned() == pinned
     assert offloaded.weight.weight_loader.__self__ is offloaded
     assert offloaded.quant_method is None
 
@@ -141,6 +142,74 @@ def test_qwen4_ple_pinned_gather_shard_boundaries_and_out_buffer():
     expected[1, 0] = rows[7]
 
     assert actual.data_ptr() == output.data_ptr()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("sharded_checkpoint", [False, True])
+def test_qwen4_ple_head_shards_match_canonical_rows(
+    monkeypatch, tp_size, dtype, sharded_checkpoint
+):
+    sizes = [3, 5, 7, 11]
+    offsets = [0, 3, 8, 15]
+    dim, padded_rows = 13, 32
+    rows = (
+        (torch.arange(padded_rows * dim, device="cuda") % 31)
+        .reshape(padded_rows, dim)
+        .to(dtype)
+    )
+    ids = torch.tensor(
+        [
+            [offset + i % size for offset, size in zip(offsets, sizes)]
+            for i in range(19)
+        ],
+        device="cuda",
+    )
+    expected = rows.to(torch.bfloat16)[ids]
+    actual = torch.zeros_like(expected)
+    for rank in range(tp_size):
+        monkeypatch.setattr(
+            qwen4_exp_module,
+            "get_parallel",
+            lambda rank=rank: SimpleNamespace(
+                tp_rank=rank, attn_tp_rank=rank, tp_group=None
+            ),
+        )
+        source = _make_source_embedding(
+            dtype=dtype,
+            embedding_dim=dim,
+            org_vocab_size=padded_rows,
+            vocab_start=rank * padded_rows // tp_size,
+            vocab_end=(rank + 1) * padded_rows // tp_size,
+            tp_size=tp_size,
+        )
+        source.weight_scale = torch.ones(1, device="cuda", dtype=torch.bfloat16)
+        offloaded = Qwen4ExpPinnedHostEmbedding(source, head_vocab_sizes=sizes)
+        assert offloaded.weight.shape[0] == sum(sizes[rank::tp_size])
+        pointer = offloaded.weight.data_ptr()
+        if sharded_checkpoint:
+            # Checkpoint splits cross head boundaries and arrive out of order.
+            for begin, end in [(9, 21), (0, 9), (21, padded_rows)]:
+                offloaded.load_rows(rows[begin:end], begin)
+        else:
+            _load_rows(offloaded, rows)
+        assert offloaded.weight.data_ptr() == pointer
+        output = offloaded.gather(ids)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            offloaded.gather(ids, out=output)
+        output.zero_()
+        graph.replay()
+        expected_shard = expected.clone()
+        for head in range(len(sizes)):
+            if head % tp_size != rank:
+                expected_shard[:, head] = 0
+        torch.testing.assert_close(output, expected_shard, rtol=0, atol=0)
+        actual += output
+        empty = offloaded.gather(ids[:0])
+        assert empty.shape == (0, len(sizes), dim)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
