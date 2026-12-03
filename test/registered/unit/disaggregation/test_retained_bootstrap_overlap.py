@@ -32,6 +32,8 @@ class TestRetainedBootstrapOverlap(CustomTestCase):
             mamba_allocator=NS(schedulable_available_size=Mock(return_value=10)),
         )
         self.scheduler = NS(
+            policy=Mock(),
+            forward_ct=0,
             waiting_queue=[],
             processed_tokens_counter=0,
             chunked_req=None,
