@@ -144,6 +144,77 @@ class TestRetainedBootstrapOverlap(CustomTestCase):
         self.assertEqual(self.queue.queue, [self.req])
         self.assertEqual(self.req.prefill_attempt_count, 0)
 
+    def test_ready_peer_gets_last_slot_before_optimistic_peer(self):
+        """A peer with published destinations can use the last slot this poll."""
+        ready = self._setup_bootstrap_poll()
+        del self.queue.ensure_metadata_buffer
+        self.queue.req_to_metadata_buffer_idx_allocator = (
+            prefill.ReqToMetadataIdxAllocator(1)
+        )
+        ready.disagg_kv_sender.pop_decode_prefix_len.return_value = 0
+        with (
+            patch.object(
+                prefill,
+                "poll_and_all_reduce_attn_cp_tp_group",
+                return_value=[KVPoll.Bootstrapping, KVPoll.WaitingForInput],
+            ),
+            patch.object(self.queue, "can_prefill_before_bootstrap", return_value=True),
+        ):
+            self.assertEqual(self.queue.pop_bootstrapped(), [ready])
+        self.assertEqual(self.queue.queue, [self.req])
+        self.assertFalse(ready.pending_bootstrap)
+        self.assertEqual(ready.metadata_buffer_index, 0)
+        self.assertEqual(self.req.prefill_attempt_count, 0)
+
+    def test_peer_ready_time_precedes_local_slot_release(self):
+        """Time waiting for a local slot must not extend the peer handshake."""
+        ready = self._setup_bootstrap_poll()
+        from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
+
+        ready.time_stats = SchedulerReqTimeStats()
+        ready.disagg_kv_sender.pop_decode_prefix_len.return_value = 0
+        self.queue.ensure_metadata_buffer.side_effect = [False, True]
+        self.assertFalse(self.queue.finalize_bootstrap(ready))
+        first_ready = ready.time_stats.bootstrap_done_time
+        self.assertGreater(first_ready, 0)
+        self.assertTrue(ready.pending_bootstrap)
+        self.assertTrue(self.queue.finalize_bootstrap(ready))
+        self.assertEqual(ready.time_stats.bootstrap_done_time, first_ready)
+        self.assertFalse(ready.pending_bootstrap)
+
+    def test_waiting_peer_becomes_ready_behind_an_optimistic_peer(self):
+        """A ready waiter gets the next FCFS opportunity while its neighbor can still run optimistically."""
+        ready = self._setup_bootstrap_poll()
+        ready.disagg_kv_sender.pop_decode_prefix_len.return_value = 0
+        old_ready = NS(**vars(ready))
+        old_ready.pending_bootstrap = False
+        self.scheduler.waiting_queue = [old_ready, self.req, ready]
+        self.scheduler.disagg_prefill_bootstrap_queue = self.queue
+        with patch.object(
+            prefill,
+            "poll_and_all_reduce_attn_cp_tp_group",
+            return_value=[
+                KVPoll.WaitingForInput,
+                KVPoll.Bootstrapping,
+                KVPoll.WaitingForInput,
+            ],
+        ):
+            prefill.SchedulerDisaggregationPrefillMixin.resolve_waiting_queue_bootstrap(
+                self.scheduler
+            )
+        self.scheduler.policy = NS(policy=prefill.CacheAgnosticPolicy.FCFS)
+        self.scheduler.enable_priority_scheduling = False
+        order = (
+            prefill.SchedulerDisaggregationPrefillMixin.disagg_prefill_admission_order
+        )
+        self.assertEqual(order(self.scheduler), [old_ready, ready, self.req])
+        self.assertEqual(self.scheduler.waiting_queue, [old_ready, self.req, ready])
+        self.scheduler.enable_priority_scheduling = True
+        self.assertIs(order(self.scheduler), self.scheduler.waiting_queue)
+        self.scheduler.enable_priority_scheduling = False
+        self.req.pending_bootstrap = False
+        self.assertEqual(order(self.scheduler), [old_ready, self.req, ready])
+
     def test_full_prompt_and_state_headroom(self):
         self.allocator.available_size.return_value = 347
         self.assertFalse(self.queue.can_retain_bootstrap(self.req))
