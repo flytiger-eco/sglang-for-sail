@@ -12,6 +12,7 @@ from typing import List, Optional, Set, Tuple, Union
 
 import numpy as np
 import numpy.typing as npt
+import torch
 import zmq
 from prometheus_client import Counter
 
@@ -74,6 +75,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.common import async_d2h
 from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
@@ -2088,7 +2090,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     raise RuntimeError(
                         f"PD Disaggregation does NOT support PD different TP sizes for non-MLA {st.upper()} hybrid models yet."
                     )
-                if has_heterogeneous_attn_tp and is_qwen4_qsa_state:
+                if is_qwen4_qsa_state:
                     if len(dst_item_lens) != len(dst_data_ptrs):
                         raise RuntimeError(
                             f"Replicated {st.upper()} destination pointer/item-length "
@@ -2113,6 +2115,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             "prefill and decode entries: "
                             f"{layout_mismatches}"
                         )
+                if has_heterogeneous_attn_tp and is_qwen4_qsa_state:
                     local_tp_rank_in_group = (
                         self.kv_args.engine_rank % self.attn_tp_size
                     )
@@ -3007,7 +3010,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         num_kv_tokens: Optional[int] = None,
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
         wait_event: Optional[object] = None,
-    ):
+    ) -> bool:
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         assert not is_last_chunk or (is_last_chunk and aux_index is not None)
 
@@ -3018,13 +3021,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             logger.debug(
                 "Request with bootstrap_room=%s already failed", bootstrap_room
             )
-            return
+            return False
 
         if bootstrap_room not in self.transfer_infos:
             # This means that the current rank is a dummy rank for this request,
             # and it has already been marked as success, so there is no need to
             # add further chunks into the transfer queue.
-            return
+            return False
 
         # NOTE(shangming): sharding according to the dst_infos to make sure
         # requests with the same dst_sessions will be added into the same
@@ -3049,6 +3052,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 wait_event=wait_event,
             )
         )
+        return True
 
     def get_session_id(self):
         return self.engine.get_session_id()
@@ -3197,23 +3201,38 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
                 ip, port, self.bootstrap_room, pair_key
             )
 
+    def copy_transfer_indices_to_host(self, indices: torch.Tensor) -> np.ndarray:
+        if indices.device.type != "cuda":
+            return super().copy_transfer_indices_to_host(indices)
+        stream = torch.cuda.current_stream(indices.device)
+        previous_ready = getattr(self, "_early_send_wait_event", None)
+        if previous_ready is not None:
+            stream.wait_event(previous_ready)
+        host = async_d2h(indices)
+        ready = torch.cuda.Event()
+        ready.record(stream)
+        self._early_send_wait_event = ready
+        # send() only counts/slices these descriptors. The transfer worker waits
+        # before reading values; the NumPy view keeps the pinned tensor alive.
+        return host.numpy()
+
     @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
     def send(
         self,
         kv_indices: npt.NDArray[np.int32],
         state_indices: Optional[List] = None,
         num_kv_tokens: Optional[int] = None,
-    ):
+    ) -> bool:
         wait_event = getattr(self, "_early_send_wait_event", None)
         self._early_send_wait_event = None
         kv_indices, index_slice, is_last_chunk, should_skip = (
             self._prepare_send_indices(kv_indices, state_indices)
         )
         if should_skip:
-            return
+            return False
 
         if not is_last_chunk:
-            self.kv_mgr.add_transfer_request(
+            queued = self.kv_mgr.add_transfer_request(
                 self.bootstrap_room,
                 kv_indices,
                 index_slice,
@@ -3223,7 +3242,7 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
                 wait_event=wait_event,
             )
         else:
-            self.kv_mgr.add_transfer_request(
+            queued = self.kv_mgr.add_transfer_request(
                 self.bootstrap_room,
                 kv_indices,
                 index_slice,
@@ -3235,6 +3254,7 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
                 wait_event=wait_event,
             )
         self._record_transfer_indices(kv_indices, state_indices)
+        return bool(queued and len(kv_indices))
 
     def poll(self) -> KVPoll:
         if self.conclude_state is None:

@@ -1,3 +1,4 @@
+import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -16,6 +17,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestOutcome,
 )
 from sglang.srt.runtime_context import get_context
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
@@ -217,6 +219,28 @@ def test_aborted_result_releases_mamba_allocated_before_kv():
     scheduler.output_streamer.stream_output.assert_called_once_with([req], False)
 
 
+@pytest.mark.parametrize("middle", [False, True])
+@patch("sglang.srt.disaggregation.prefill.release_kv_cache", side_effect=_free_req)
+def test_aborted_draft_seed_is_not_read_back(release_kv_cache, middle):
+    scheduler = _Scheduler()
+    scheduler.spec_algorithm = SpeculativeAlgorithm.EAGLE
+    req = _Req(inflight_middle_chunks=int(middle))
+    req.extend_end = 50
+    draft_input = SimpleNamespace(hidden_states=Mock(), dsa_topk_indices=Mock())
+    draft_input.hidden_states.to.side_effect = AssertionError("unused seed readback")
+    draft_input.dsa_topk_indices.to.side_effect = AssertionError("unused seed readback")
+    batch = _batch(req)
+    batch.spec_info = draft_input
+    result = _result()
+    result.next_draft_input = draft_input
+
+    scheduler.process_batch_result_disagg_prefill(batch, result)
+
+    draft_input.hidden_states.to.assert_not_called()
+    draft_input.dsa_topk_indices.to.assert_not_called()
+    release_kv_cache.assert_called_once()
+
+
 @pytest.mark.parametrize("transport_error", [False, True])
 @pytest.mark.parametrize(
     "status,http_status,err_type",
@@ -266,6 +290,29 @@ def test_sampling_mask_abort_preserves_error_and_releases_once(
     )
     scheduler.output_streamer.stream_output.assert_called_once_with([req], False)
     scheduler.send_kv_chunk.assert_not_called()
+
+
+class TestPrefillEarlyStagingRows(unittest.TestCase):
+    def test_early_data_keeps_source_pages_until_transfer_finishes(self):
+        scheduler = _Scheduler()
+        scheduler.cache_unfinished_disagg_prefill = Mock()
+        req = _Req(inflight_middle_chunks=0)
+        req.pending_bootstrap = False
+        req.to_finish = None
+        req.finished_reason = None
+        req.extend_end = len(req.origin_input_ids)
+        req.prefix_len = 0
+        req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
+        result = _result()
+        result.early_staging_rows = frozenset({0})
+
+        scheduler.process_batch_result_disagg_prefill(_batch(req), result)
+
+        scheduler.cache_unfinished_disagg_prefill.assert_not_called()
+        self.assertEqual(req.prefix_len, req.extend_end)
+        self.assertIn(req, scheduler.disagg_prefill_inflight_queue)
+        scheduler.send_kv_chunk.assert_called_once()
+        self.assertTrue(scheduler.send_kv_chunk.call_args.kwargs.get("last_chunk"))
 
 
 if __name__ == "__main__":

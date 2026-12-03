@@ -1808,7 +1808,6 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 );
             }
         } else {
-            let value_slice = state.value.narrow(0, cursor as i64, prefix_len as i64);
             let mut consumed_from = prefix_len;
             // Let each component claim ownership of overlapping KV slots.
             for i in 0..self.components.len() {
@@ -1818,7 +1817,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                     node_id,
                     prefix_len,
                     cursor,
-                    value_slice.shallow_clone(),
+                    state.value.shallow_clone(),
                     &params,
                     state
                         .result
@@ -1841,17 +1840,17 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 if swa_already_freed > 0 {
                     state
                         .pending_actions
-                        .push(CacheAction::FreeDeviceKVFullOnly(vec![value_slice.narrow(
+                        .push(CacheAction::FreeDeviceKVFullOnly(vec![state.value.narrow(
                             0,
-                            dup_start as i64,
+                            (cursor + dup_start) as i64,
                             swa_already_freed as i64,
                         )]));
                 }
                 if swa_already_freed < dup_len {
                     state.pending_actions.push(CacheAction::FreeDeviceKV(vec![
-                        value_slice.narrow(
+                        state.value.narrow(
                             0,
-                            (dup_start + swa_already_freed) as i64,
+                            (cursor + dup_start + swa_already_freed) as i64,
                             (dup_len - swa_already_freed) as i64,
                         ),
                     ]));

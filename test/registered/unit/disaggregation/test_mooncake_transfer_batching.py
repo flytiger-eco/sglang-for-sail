@@ -6,13 +6,19 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import numpy as np
+import torch
 
-from sglang.srt.disaggregation.base.conn import StateType
-from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation.common.conn import CommonKVSender
+from sglang.srt.disaggregation.common.utils import TransferKVChunk
+from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVSender
+from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.mem_cache.common import kv_to_page_indices
+from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
+register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 
 
 class TestMooncakeTransferBatching(unittest.TestCase):
@@ -412,6 +418,377 @@ class TestDcpPackLifetime(CustomTestCase):
                 release.set()
             self.assertEqual(future.result(timeout=10), 17)
         self.assertEqual(observed, [11])
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "descriptor readback requires CUDA")
+class TestMooncakeDescriptorReadback(CustomTestCase):
+    def test_aborted_worker_does_not_recycle_pending_pinned_copy(self):
+        sender = object.__new__(MooncakeKVSender)
+        source = torch.full((262144,), 17, dtype=torch.int64, device="cuda")
+        stream = torch.cuda.Stream()
+        torch.empty_like(source, device="cpu", pin_memory=True)
+        manager, queue = TestMooncakeEarlySend()._worker(None)
+        chunk = queue.get_nowait()
+        self.assertIsNone(queue.get_nowait())
+        manager.request_status[1] = KVPoll.Failed
+        torch.cuda.synchronize()
+        with torch.cuda.stream(stream):
+            torch.cuda._sleep(500_000_000)
+            host = sender.copy_transfer_indices_to_host(source)
+        ready = sender._early_send_wait_event
+        pending_address = host.ctypes.data
+        chunk.prefill_kv_indices = host
+        chunk.wait_event = ready
+        queue.put(chunk)
+        queue.put(None)
+        del host, chunk
+        try:
+            MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
+            manager.send_kvcache.assert_not_called()
+            manager._maybe_ack_drained_abort.assert_called_once_with(1)
+            # The failed room intentionally skips the event wait. PyTorch's
+            # pinned allocator must retain its storage until D2H completes.
+            self.assertFalse(ready.query())
+            replacement = torch.full(
+                source.shape, 99, dtype=source.dtype, pin_memory=True
+            )
+            self.assertFalse(ready.query())
+            self.assertNotEqual(replacement.data_ptr(), pending_address)
+        finally:
+            ready.synchronize()
+        self.assertTrue(torch.all(replacement == 99))
+
+    def test_queued_descriptors_preserve_barriers_state_and_cp_slices(self):
+        for cp_size, rank, sharded, with_state in (
+            (1, 0, False, False),
+            (2, 0, False, True),
+            (4, 3, False, True),
+            (2, 1, True, True),
+        ):
+            with self.subTest(
+                cp_size=cp_size, rank=rank, sharded=sharded, with_state=with_state
+            ):
+                queue = SimpleQueue()
+                manager = SimpleNamespace(
+                    disaggregation_mode=DisaggregationMode.PREFILL,
+                    request_status={1: KVPoll.WaitingForInput},
+                    check_status=lambda room: KVPoll.WaitingForInput,
+                    transfer_infos={1: {"127.0.0.1:80": object()}},
+                    transfer_queues=[queue],
+                    enable_all_cp_ranks_for_transfer=True,
+                    ring_cp_sharded=sharded,
+                    is_dummy_cp_rank=False,
+                    attn_cp_size=cp_size,
+                    attn_cp_rank=rank,
+                )
+                manager.add_transfer_request = lambda *args, **kwargs: (
+                    MooncakeKVManager.add_transfer_request(manager, *args, **kwargs)
+                )
+                sender = object.__new__(MooncakeKVSender)
+                sender.kv_mgr = manager
+                sender.bootstrap_room = 1
+                sender.aux_index = 0
+                sender.trace_ctx = MagicMock()
+                sender.curr_idx = 0
+                sender.num_kv_indices = 4
+                sender._transfer_num_kv_indices = 0
+                sender._transfer_num_state_indices = 0
+                source = torch.arange(8, 24, dtype=torch.int64, device="cuda")
+                state = torch.zeros(1, dtype=torch.int64, device="cuda")
+                torch.empty(16, dtype=torch.int64, pin_memory=True)
+                forward, descriptors = torch.cuda.Stream(), torch.cuda.Stream()
+                kv_ready = torch.cuda.Event()
+                # Warm page arithmetic and copy setup before checking that CPU
+                # enqueue completes while the forward event remains pending.
+                kv_to_page_indices(
+                    source[:8], 4, copy_to_host=sender.copy_transfer_indices_to_host
+                )
+                torch.cuda.synchronize()
+                with patch(
+                    "sglang.srt.disaggregation.common.conn.get_parallel",
+                    return_value=SimpleNamespace(enable_dsa_cache_layer_split=False),
+                ):
+                    with torch.cuda.stream(forward):
+                        torch.cuda._sleep(500_000_000)
+                        state.fill_(17)
+                        kv_ready.record()
+                    sender._early_send_wait_event = kv_ready
+                    previous_mode = torch.cuda.get_sync_debug_mode()
+                    try:
+                        torch.cuda.set_sync_debug_mode("error")
+                        with torch.cuda.stream(descriptors):
+                            state_host = (
+                                sender.copy_transfer_indices_to_host(state)
+                                if with_state
+                                else None
+                            )
+                            for start in (0, 8):
+                                pages = kv_to_page_indices(
+                                    source[start : start + 8],
+                                    4,
+                                    copy_to_host=sender.copy_transfer_indices_to_host,
+                                )
+                                sender.send(
+                                    pages,
+                                    [state_host] if start and with_state else None,
+                                )
+                        self.assertFalse(kv_ready.query())
+                    finally:
+                        torch.cuda.set_sync_debug_mode(previous_mode)
+                chunks = [queue.get_nowait(), queue.get_nowait()]
+                self.assertIsNot(chunks[0].wait_event, chunks[1].wait_event)
+                self.assertIsNone(sender._early_send_wait_event)
+                self.assertEqual(sender.curr_idx, 4)
+                # Simulate the transfer worker's existing readiness contract.
+                for i, chunk in enumerate(chunks):
+                    chunk.wait_event.synchronize()
+                    expected_pages = np.arange(2 + 2 * i, 4 + 2 * i)
+                    if not sharded and cp_size > 1:
+                        lo = max(2 * i, rank * (4 // cp_size))
+                        hi = min(2 * i + 2, (rank + 1) * (4 // cp_size))
+                        expected_pages = np.arange(2 + lo, 2 + max(lo, hi))
+                    np.testing.assert_array_equal(
+                        chunk.prefill_kv_indices, expected_pages
+                    )
+                    self.assertEqual(chunk.is_last_chunk, i == 1)
+                if with_state:
+                    np.testing.assert_array_equal(chunks[-1].state_indices[0], [17])
+
+
+class TestMooncakeEarlySend(unittest.TestCase):
+    def test_computed_staging_reserves_last_grid_and_fences_the_worker(self):
+        from sglang.srt.disaggregation import prefill
+
+        scheduler = MagicMock(transfer_backend=prefill.TransferBackend.MOONCAKE)
+        req = SimpleNamespace(
+            origin_input_ids=range(448 + 16384),
+            disagg_decode_prefix_len=448,
+            start_send_idx=448,
+            disagg_kv_sender=MagicMock(),
+            pending_bootstrap=False,
+            discard_output_reason=None,
+            to_finish=None,
+            finished_reason=None,
+        )
+        req.disagg_kv_sender.kv_mgr.get_staging_grid_tokens.return_value = 8192
+        scheduler._send_early_staging_chunk = prefill.SchedulerDisaggregationPrefillMixin._send_early_staging_chunk.__get__(
+            scheduler
+        )
+        scheduler.send_kv_chunk.return_value = True
+        send = prefill.SchedulerDisaggregationPrefillMixin.maybe_send_computed_staging_chunk
+        with (
+            patch.object(
+                prefill, "get_parallel", return_value=SimpleNamespace(pp_size=1)
+            ),
+            patch.object(torch.cuda, "Event") as event,
+        ):
+            self.assertFalse(send(scheduler, req, 448 + 8191))
+            req.pending_bootstrap = True
+            self.assertFalse(send(scheduler, req, len(req.origin_input_ids)))
+            req.pending_bootstrap = False
+            self.assertTrue(send(scheduler, req, len(req.origin_input_ids)))
+            scheduler.send_kv_chunk.assert_called_once_with(
+                req, last_chunk=False, end_idx=448 + 8192
+            )
+            event.return_value.record.assert_called_once_with(scheduler.forward_stream)
+            self.assertIs(
+                req.disagg_kv_sender._early_send_wait_event, event.return_value
+            )
+            req.start_send_idx = 448 + 8192
+            self.assertFalse(send(scheduler, req, len(req.origin_input_ids)))
+            event.assert_called_once()
+
+            req.start_send_idx = 448
+            req.has_early_staging_send = False
+            scheduler.send_kv_chunk.return_value = False
+            self.assertFalse(send(scheduler, req, len(req.origin_input_ids)))
+            self.assertFalse(req.has_early_staging_send)
+
+    def test_cpu_descriptors_do_not_initialize_cuda(self):
+        sender = object.__new__(MooncakeKVSender)
+        indices = torch.arange(16)
+        with patch("torch.cuda.current_stream", side_effect=AssertionError):
+            actual = kv_to_page_indices(
+                indices, 4, copy_to_host=sender.copy_transfer_indices_to_host
+            )
+        np.testing.assert_array_equal(actual, [0, 1, 2, 3])
+
+    def test_sharded_cp_sends_every_logical_page_from_every_rank(self):
+        for cp_size, pages, chunk_size in ((2, 1, 1), (4, 1, 1), (4, 7, 3)):
+            for rank in range(cp_size):
+                with self.subTest(cp_size=cp_size, pages=pages, rank=rank):
+                    manager = SimpleNamespace(
+                        enable_all_cp_ranks_for_transfer=True,
+                        ring_cp_sharded=True,
+                        is_dummy_cp_rank=False,
+                        attn_cp_size=cp_size,
+                        attn_cp_rank=rank,
+                        add_transfer_request=MagicMock(),
+                    )
+                    sender = SimpleNamespace(
+                        kv_mgr=manager,
+                        bootstrap_room=1,
+                        aux_index=0,
+                        trace_ctx=MagicMock(),
+                        curr_idx=0,
+                        num_kv_indices=pages,
+                        _record_transfer_indices=MagicMock(),
+                    )
+                    sender._prepare_send_indices = lambda ids, state: (
+                        CommonKVSender._prepare_send_indices(sender, ids, state)
+                    )
+                    for start in range(0, pages, chunk_size):
+                        end = min(start + chunk_size, pages)
+                        ids = np.arange(start, end, dtype=np.int32) + 100
+                        with patch(
+                            "sglang.srt.disaggregation.common.conn.get_parallel",
+                            return_value=SimpleNamespace(
+                                enable_dsa_cache_layer_split=False
+                            ),
+                        ):
+                            MooncakeKVSender.send(sender, ids)
+                        args = manager.add_transfer_request.call_args.args
+                        np.testing.assert_array_equal(args[1], ids)
+                        self.assertEqual(args[2], slice(start, end))
+                        self.assertEqual(args[3], end == pages)
+
+    def setUp(self):
+        config = patch(
+            "sglang.srt.disaggregation.mooncake.conn.get_disagg",
+            return_value=SimpleNamespace(disaggregation_require_bulk=False),
+        )
+        config.start()
+        self.addCleanup(config.stop)
+
+    def test_sender_queues_event_once_without_waiting_on_scheduler(self):
+        for last in (False, True):
+            with self.subTest(last=last):
+                ready = MagicMock()
+                manager = MagicMock()
+                sender = SimpleNamespace(
+                    kv_mgr=manager,
+                    bootstrap_room=1,
+                    aux_index=0,
+                    trace_ctx=MagicMock(),
+                    _early_send_wait_event=ready,
+                    _prepare_send_indices=lambda ids, state: (
+                        ids,
+                        slice(0, 1),
+                        last,
+                        False,
+                    ),
+                    _record_transfer_indices=MagicMock(),
+                )
+                MooncakeKVSender.send(sender, [0])
+                self.assertIs(
+                    manager.add_transfer_request.call_args.kwargs["wait_event"], ready
+                )
+                ready.synchronize.assert_not_called()
+                MooncakeKVSender.send(sender, [1])
+                self.assertIsNone(
+                    manager.add_transfer_request.call_args.kwargs["wait_event"]
+                )
+
+    def test_manager_preserves_event_in_queued_chunk(self):
+        queue = SimpleQueue()
+        ready = MagicMock()
+        manager = SimpleNamespace(
+            disaggregation_mode=DisaggregationMode.PREFILL,
+            request_status={1: KVPoll.WaitingForInput},
+            check_status=lambda room: KVPoll.WaitingForInput,
+            transfer_infos={1: {"127.0.0.1:80": object()}},
+            transfer_queues=[queue],
+        )
+        MooncakeKVManager.add_transfer_request(
+            manager, 1, [0], slice(0, 1), False, wait_event=ready
+        )
+        self.assertIs(queue.get_nowait().wait_event, ready)
+        ready.synchronize.assert_not_called()
+
+    def _worker(self, event):
+        chunk = TransferKVChunk(
+            1, [0], slice(0, 1), False, None, None, wait_event=event
+        )
+        queue = SimpleQueue()
+        queue.put(chunk)
+        queue.put(None)
+        peer = SimpleNamespace(
+            is_dummy=False,
+            mooncake_session_id="peer",
+            dst_device_kv_indices=None,
+            dst_kv_indices=[10],
+        )
+        registration = SimpleNamespace(
+            requires_dcp_relayout=False,
+            dst_kv_ptrs=[1000],
+            dst_kv_layer_ids=[0],
+            dst_kv_item_len=16,
+            dst_attn_tp_size=1,
+        )
+        manager = SimpleNamespace(
+            enable_trace=False,
+            enable_staging=False,
+            ring_cp_sharded=False,
+            enable_deferred_decode_kv_release=True,
+            _staging_outstanding=defaultdict(int),
+            request_status={1: KVPoll.WaitingForInput},
+            transfer_infos={1: {"peer": peer}},
+            _prefill_unique_rank=lambda: 0,
+            session_lock=Lock(),
+            failed_sessions=set(),
+            # Read under session_lock alongside failed_sessions on every
+            # non-dummy req, and invoked by the worker's except path.
+            state_layout_rejections={},
+            poison_deferred_ack_room=MagicMock(),
+            decode_kv_args_table={"peer": registration},
+            _get_dsa_cache_transfer_skip_flags=lambda reg: (False, False),
+            kv_args=SimpleNamespace(kv_data_ptrs=[1]),
+            is_mla_backend=True,
+            send_kvcache=MagicMock(return_value=0),
+            _maybe_ack_drained_abort=MagicMock(),
+            bootstrap_port=8998,
+        )
+        manager.check_status = lambda room: manager.request_status[room]
+        return manager, queue
+
+    def test_worker_waits_before_reading_kv(self):
+        ready = MagicMock()
+        manager, queue = self._worker(ready)
+
+        def transfer(*args, **kwargs):
+            ready.synchronize.assert_called_once_with()
+            return 0
+
+        manager.send_kvcache.side_effect = transfer
+        MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
+        manager.send_kvcache.assert_called_once()
+
+    def test_abort_during_wait_prevents_transfer_and_releases_ack(self):
+        ready = MagicMock()
+        manager, queue = self._worker(ready)
+        ready.synchronize.side_effect = lambda: manager.request_status.update(
+            {1: KVPoll.Failed}
+        )
+        MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
+        ready.synchronize.assert_called_once_with()
+        manager.send_kvcache.assert_not_called()
+        manager._maybe_ack_drained_abort.assert_called_once_with(1)
+        self.assertNotIn(1, manager._staging_outstanding)
+
+    def test_failed_room_skips_wait(self):
+        ready = MagicMock()
+        manager, queue = self._worker(ready)
+        manager.request_status[1] = KVPoll.Failed
+        MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
+        ready.synchronize.assert_not_called()
+        manager.send_kvcache.assert_not_called()
+        manager._maybe_ack_drained_abort.assert_called_once_with(1)
+        self.assertNotIn(1, manager._staging_outstanding)
+
+    def test_worker_preserves_no_event_path(self):
+        manager, queue = self._worker(None)
+        MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
+        manager.send_kvcache.assert_called_once()
 
 
 if __name__ == "__main__":

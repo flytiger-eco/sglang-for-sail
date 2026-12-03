@@ -86,6 +86,7 @@ from sglang.srt.disaggregation.decode import (
 from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
     DecodeKVCacheOffloadManager,
 )
+from sglang.srt.disaggregation.diagnostics import log_admission
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.expanded_input import expanded_input_pair_key
 from sglang.srt.disaggregation.prefill import (
@@ -1454,6 +1455,12 @@ class Scheduler(
             configure_gc_logger()
 
     def init_disaggregation(self):
+        parallel = get_parallel()
+        self._log_pd_admission = (
+            self.server_args.enable_request_time_stats_logging
+            and parallel.pp_rank == parallel.attn_cp_rank == parallel.attn_tp_rank == 0
+            and get_disagg().disaggregation_mode in ("prefill", "decode")
+        )
         self.mm_receiver = None
         self.disagg_prefill_bootstrap_queue = None
         self.disagg_prefill_inflight_queue = None
@@ -3926,6 +3933,8 @@ class Scheduler(
             and not self.enable_priority_preemption
         ):
             running_batch.batch_is_full = True
+            if self.waiting_queue:
+                log_admission(self, self.waiting_queue[0], "p_no_request_row")
             return None, running_batch
 
         # Get priority queue
@@ -4004,7 +4013,21 @@ class Scheduler(
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
         # Get requests from the waiting queue to a new prefill batch
-        for req in self.waiting_queue:
+        candidates = self.waiting_queue
+        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            candidates = self.disagg_prefill_admission_order()
+        for req in candidates:
+            # A spent pass budget admits no one, even before the first
+            # candidate: the resumed chunk or mixed decode rows can spend it.
+            if adder.budget_state() == AddReqResult.OTHER:
+                log_admission(
+                    self,
+                    req,
+                    "p_pass_budget",
+                    chunk_tokens_left=adder.rem_chunk_tokens,
+                    input_tokens_left=adder.rem_input_tokens,
+                )
+                break
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
                 continue
 
@@ -4097,6 +4120,12 @@ class Scheduler(
                 # lifecycle and freeing them here causes double-free.
                 added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
                 if not added:
+                    log_admission(
+                        self,
+                        req,
+                        "p_adder_" + res.name.lower(),
+                        chunk_tokens_left=adder.rem_chunk_tokens,
+                    )
                     # init_next_round_input() may stage deferred Mamba COW/clear
                     # metadata before add_one_req() rejects the request.
                     req.kv.mamba_cow_src_index = None
@@ -4122,6 +4151,18 @@ class Scheduler(
             for req in can_run_list:
                 retries.cancel(req.rid)
         self.waiting_queue = [x for x in self.waiting_queue if x not in can_run_set]
+        if self.waiting_queue and getattr(self, "_log_pd_admission", False) is True:
+            log_admission(
+                self,
+                self.waiting_queue[0],
+                "p_waiting_after_batch",
+                chunk_tokens_left=adder.rem_chunk_tokens,
+                input_tokens_left=adder.rem_input_tokens,
+                batch_input_tokens=adder.log_input_tokens,
+                batch_rows=len(can_run_list),
+                free_request_rows=self.req_to_token_pool.available_size(),
+                chunked_rid=self.chunked_req.rid if self.chunked_req else None,
+            )
         if adder.preempt_list:
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)
@@ -4425,6 +4466,9 @@ class Scheduler(
         # PD prefill: early-send cached prefix KV, overlapping the suffix forward.
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             for req in batch.reqs:
+                log_admission(
+                    self, req, "p_run_batch", batch_tokens=batch.extend_num_tokens
+                )
                 self.maybe_send_cached_prefix_chunk(req)
 
         # Run forward

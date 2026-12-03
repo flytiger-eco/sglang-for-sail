@@ -1835,6 +1835,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             dp_padding_mode=forward_batch.dp_padding_mode,
             global_dp_buffer_len=forward_batch.global_dp_buffer_len,
             mrope_positions=mrope_positions,
+            mrope_max_position=forward_batch.mrope_max_position,
             spec_algorithm=forward_batch.spec_algorithm,
             spec_info=padded_spec_info,
             capture_hidden_mode=forward_batch.capture_hidden_mode,

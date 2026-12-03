@@ -138,7 +138,11 @@ class QSAExtendAttnInputs(msgspec.Struct, frozen=True):
 def _build_extend_attn_inputs(
     *, extend_lens, sequence_lens, extend_seq_lens, device
 ) -> QSAExtendAttnInputs:
-    kv_lens = torch.tensor(sequence_lens, dtype=torch.int32, device=device)
+    kv_lens = torch.tensor(
+        sequence_lens,
+        dtype=torch.int32,
+        pin_memory=torch.device(device).type == "cuda",
+    ).to(device, non_blocking=True)
     return QSAExtendAttnInputs(
         lengths_key=(tuple(extend_lens), tuple(sequence_lens)),
         cu_seqlens_q=F.pad(
@@ -483,12 +487,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
         draft_tokens = int(getattr(spec_info, "draft_token_num", 0) or 0)
         if draft_tokens > self.compress_ratio:
-            # The pending-group ring keys state by position % ratio; a verify
-            # window wider than the ratio would collide within one forward.
             raise NotImplementedError(
                 "Qwen QSA requires speculative_num_draft_tokens <= the QSA "
-                f"compress ratio ({self.compress_ratio}): the pending "
-                f"index-key ring holds one group; got {draft_tokens}"
+                f"compress ratio ({self.compress_ratio}); got {draft_tokens}"
             )
 
     @staticmethod
@@ -869,6 +870,13 @@ class QwenSparseAttnBackend(AttentionBackend):
                         dtype=torch.int32,
                     ),
                     extend_seq_lens.to(torch.long),
+                    # Physical token rows can include DP padding. The host
+                    # lengths give the exact mapping size without a GPU readback.
+                    output_size=(
+                        sum(forward_batch.extend_seq_lens_cpu)
+                        if forward_batch.extend_seq_lens_cpu is not None
+                        else None
+                    ),
                 )
                 # More mapped rows than physical would index past them;
                 # fewer is fine (DP MAX_LEN padding is trimmed downstream).
@@ -923,6 +931,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 sequence_lengths=sequence_lengths,
                 logical_positions=ring_logical_positions,
                 compress_ratio=self.compress_ratio,
+                ring_size=self.token_to_kv_pool.qsa_ring_size,
                 is_extend=group_member_rows is not None,
             )
             if not decode_like:
@@ -949,6 +958,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                         group_end_positions=group_positions.long(),
                         sequence_ids=group_sequence_ids.long(),
                         compress_ratio=self.compress_ratio,
+                        ring_size=self.token_to_kv_pool.qsa_ring_size,
                     )
         indexer_metadata = QSAIndexerMetadata(
             sequence_lengths=sequence_lengths,
@@ -1040,10 +1050,14 @@ class QwenSparseAttnBackend(AttentionBackend):
     def _rope_max_position(forward_batch, *, speculative_paged: bool) -> int:
         """Largest RoPE coordinate of this forward, resolved once per forward.
 
-        Plain extend/decode text positions run up to ``seq_len - 1``, known on
-        the host. MRoPE and speculative coordinates are not, so read them off
-        the device here once instead of once per QSA layer.
+        Plain text positions and prefill MRoPE bounds are known on the host.
+        Other coordinates fall back to one device read per forward instead
+        of one per QSA layer.
         """
+        if not speculative_paged and forward_batch.mrope_positions is not None:
+            host_max = getattr(forward_batch, "mrope_max_position", None)
+            if host_max is not None:
+                return host_max
         text_positions = (
             forward_batch.mrope_positions is None
             and not speculative_paged
@@ -1461,6 +1475,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 sequence_lengths=metadata.sequence_lengths,
                 logical_positions=current_positions,
                 compress_ratio=ratio,
+                ring_size=pool.qsa_ring_size,
                 is_extend=False,
             )
         )
@@ -1470,6 +1485,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 group_end_positions=current_positions,
                 sequence_ids=metadata.token_to_batch_idx.long(),
                 compress_ratio=ratio,
+                ring_size=pool.qsa_ring_size,
             ).to(torch.int32)
         )
 
@@ -1518,7 +1534,17 @@ class QwenSparseAttnBackend(AttentionBackend):
             return
         if metadata is None:
             metadata = self.get_indexer_metadata(layer_id, forward_batch)
-        if metadata.is_cuda_graph or forward_batch.forward_mode.is_draft_extend_v2():
+        extend_lens_cpu = getattr(forward_batch, "extend_seq_lens_cpu", None)
+        packed_prefill = (
+            forward_batch.forward_mode.is_extend_without_speculative()
+            and extend_lens_cpu is not None
+            and 0 < sum(extend_lens_cpu) <= topk_indices.shape[0]
+        )
+        if (
+            metadata.is_cuda_graph
+            or forward_batch.forward_mode.is_draft_extend_v2()
+            or packed_prefill
+        ):
             self._capture_mtp_sparse_indices_from_extend_lens(
                 topk_indices, forward_batch, metadata, layer_id
             )
@@ -1557,7 +1583,8 @@ class QwenSparseAttnBackend(AttentionBackend):
     def _capture_mtp_sparse_indices_from_extend_lens(
         self, topk_indices, forward_batch, metadata, layer_id: int
     ) -> None:
-        """DRAFT_EXTEND_V2 packs each request as [front rows][draft-window rows],
+        """Plain EXTEND uses the final row of each packed request.
+        DRAFT_EXTEND_V2 packs each request as [front rows][draft-window rows],
         so its last accepted row is block_end - (window - front - num_accept);
         rows with no real request (zero extend, padding slot 0) go to the trash row."""
 

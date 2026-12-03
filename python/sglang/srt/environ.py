@@ -328,6 +328,10 @@ class Envs:
     # Bitwise-exact, shape-guarded Qwen4 PLE decode fusion. Unsupported inputs
     # and phases fall back to the original implementation.
     SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)
+    SGLANG_PPU_GATED_HC_MEGA = EnvBool(True)
+    SGLANG_PPU_QWEN_MEGAMOE_OVERLAP = EnvBool(True)
+    SGLANG_PPU_GDN_VERIFY_FRONT = EnvBool(True)
+    SGLANG_PPU_GDN_VERIFY_FP8_PROJ = EnvBool(False)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device
@@ -476,6 +480,12 @@ class Envs:
     SGLANG_TEST_PD_DISAGG_BACKEND = EnvStr("mooncake")
     SGLANG_TEST_PD_DISAGG_DEVICES = EnvStr(None)
     SGLANG_TEST_FORCE_OPTIMISTIC_PREFILL_RETRY_PROB = EnvFloat(0.0)
+    # Idle-only bootstrap overlap that retains request-owned KV/Mamba state.
+    # Unlike optimistic retries, it never releases/recomputes a pending request.
+    SGLANG_DISAGG_RETAINED_BOOTSTRAP_OVERLAP = EnvBool(False)
+    # Opt-in capacity for retained overlap; 2 only adds a request behind a
+    # completed retained prefill still waiting for bootstrap. Keep 1 by default.
+    SGLANG_DISAGG_RETAINED_BOOTSTRAP_MAX_REQUESTS = EnvInt(1)
     SGLANG_TEST_SCRIPTED_RUNTIME = EnvBool(False)
     SGLANG_TEST_SCRIPTED_RUNTIME_IPC_ADDR = EnvStr(None)
     SGLANG_TEST_SCRIPTED_RUNTIME_OUT_OF_BAND_ERROR_PATH = EnvStr(None)
@@ -714,6 +724,7 @@ class Envs:
     # Radix and sparse KV caches
     # ===================================================================
     SGLANG_RADIX_FORCE_MISS = EnvBool(False)
+    SGLANG_ENABLE_WAITING_PREFIX_REFRESH = EnvBool(True)
     SGLANG_CHUNKED_PREFIX_CACHE_THRESHOLD = EnvInt(8192)
     SGLANG_MAX_KV_CHUNK_CAPACITY = EnvInt(128 * 1024)
     # Kill-switch for the shared-index (IndexShare) swap-in prefetch

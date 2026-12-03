@@ -102,6 +102,71 @@ class TestEagleWorkerV2Topk1FastPath(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
 
+    def test_qsa_index_seeds_only_exist_where_draft_decode_consumes_them(self):
+        """P-only workers must not synchronize to save untransferred decode seeds."""
+        from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
+        from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+            QwenSparseAttnBackend,
+            QwenSparseMultiStepDraftBackend,
+        )
+
+        for mode in ("prefill", "decode", "null"):
+            with self.subTest(mode=mode):
+                override = get_context().override_server_args(
+                    disaggregation_mode=mode,
+                    speculative_num_steps=2,
+                    speculative_adaptive=False,
+                )
+                override.install()
+                try:
+                    worker = _make_worker(2, 3)
+                    runner = SimpleNamespace(
+                        device=DEVICE,
+                        token_to_kv_pool=SimpleNamespace(
+                            qsa_token_topk=4, qsa_compress_ratio=4
+                        ),
+                        req_to_token_pool=SimpleNamespace(
+                            req_to_token=torch.zeros((4, 16), device=DEVICE)
+                        ),
+                        model_config=SimpleNamespace(
+                            context_len=16,
+                            hf_config=SimpleNamespace(
+                                index_share_for_mtp_iteration=True
+                            ),
+                        ),
+                    )
+                    worker.draft_runner = runner
+                    worker.draft_attn_backend = QwenSparseMultiStepDraftBackend(
+                        runner, topk=1, speculative_num_steps=2
+                    )
+                    worker.draft_extend_attn_backend = QwenSparseAttnBackend(runner)
+                    indexer = QSAIndexer.__new__(QSAIndexer)
+                    torch.nn.Module.__init__(indexer)
+                    indexer.layer_id = 0
+                    runner.model = torch.nn.ModuleList([indexer])
+                    worker._configure_qsa_mtp_index_share()
+                    extend_backend = worker.draft_extend_attn_backend
+                    batch = SimpleNamespace(
+                        forward_mode=ForwardMode.EXTEND, _original_forward_mode=None
+                    )
+                    self.assertEqual(
+                        extend_backend.should_capture_mtp_sparse_indices(batch),
+                        mode != "prefill",
+                    )
+                    state = extend_backend._mtp_shared_sparse_indices
+                    if mode == "prefill":
+                        self.assertIsNone(state)
+                    else:
+                        self.assertIsNotNone(state)
+                        self.assertIs(
+                            worker.draft_attn_backend.attn_backends[
+                                0
+                            ]._mtp_shared_sparse_indices,
+                            state,
+                        )
+                finally:
+                    override.restore()
+
     def test_fast_path_matches_slow_path(self):
         bs = 3
         for num_steps in (1, 2, 3, 4):

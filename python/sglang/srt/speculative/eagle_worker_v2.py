@@ -109,6 +109,7 @@ from sglang.srt.model_executor.runner import (
 from sglang.srt.runtime_context import (
     get_context,
     get_device,
+    get_disagg,
     get_exec,
     get_model,
     get_parallel,
@@ -479,6 +480,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         hf_config = self.draft_runner.model_config.hf_config
         if (
             not _qsa_index_share_requested(hf_config)
+            # These backend-local seeds are only consumed by later draft
+            # decode steps, and are not part of the P->D KV transfer.
+            or get_disagg().disaggregation_mode == "prefill"
             or self.topk != 1
             or self.speculative_num_steps <= 1
             or not isinstance(self.draft_attn_backend, QwenSparseMultiStepDraftBackend)

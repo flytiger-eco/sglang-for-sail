@@ -719,6 +719,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # For Qwen2-VL
     mrope_positions: torch.Tensor = None
+    # Prefill coordinates are constructed on the host. Preserve their bound
+    # before H2D so attention metadata need not synchronize the forward stream.
+    mrope_max_position: Optional[int] = None
 
     # For two-batch overlap
     tbo_parent_token_range: Optional[Tuple[int, int]] = None
@@ -1597,10 +1600,13 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     )
             mrope_positions_list[batch_idx] = mrope_positions
 
-        self.mrope_positions = torch.cat(
-            mrope_positions_list,
-            dim=1,
-        ).to(dtype=torch.int64, device=model_runner.device, non_blocking=True)
+        mrope_positions = torch.cat(mrope_positions_list, dim=1)
+        self.mrope_max_position = (
+            int(mrope_positions.max()) if mrope_positions.numel() else 0
+        )
+        self.mrope_positions = mrope_positions.to(
+            dtype=torch.int64, device=model_runner.device, non_blocking=True
+        )
 
     def _pad_tensor_to_size(self, tensor: torch.Tensor, size: int, *, value: int = 0):
         if value == 0:

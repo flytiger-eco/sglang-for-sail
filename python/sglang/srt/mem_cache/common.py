@@ -40,8 +40,44 @@ class RetractionBackup(NamedTuple):
     mamba_cpu: Any = None
 
 
-def kv_to_page_indices(kv_indices: torch.Tensor, page_size: int) -> np.ndarray:
-    return (kv_indices[::page_size] // page_size).cpu().numpy()
+def _req_radix_key(
+    tree_cache: BasePrefixCache,
+    req: Req,
+    token_ids: list[int],
+    max_prefix_len: Optional[int] = None,
+):
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+
+    # A reused prefix may carry stale or unwritten SWA (the unified_kv ring, decoder
+    # bounded replay); cap the match so the window is re-prefilled.
+    reprefill_tail = tree_cache.swa_reprefill_tail_tokens()
+    key_limit = max(0, len(token_ids) - reprefill_tail) if reprefill_tail else None
+    if max_prefix_len is not None:
+        key_limit = (
+            max_prefix_len if key_limit is None else min(key_limit, max_prefix_len)
+        )
+    return RadixKey(
+        token_ids=token_ids,
+        extra_key=req.extra_key,
+        limit=key_limit,
+        cache_salt=req.cache_salt,
+    )
+
+
+def touch_waiting_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
+    tree_cache.touch_prefix(
+        _req_radix_key(tree_cache, req, req.origin_input_ids + req.output_ids)
+    )
+
+
+def kv_to_page_indices(
+    kv_indices: torch.Tensor,
+    page_size: int,
+    *,
+    copy_to_host: Optional[Callable[[torch.Tensor], np.ndarray]] = None,
+) -> np.ndarray:
+    indices = kv_indices[::page_size] // page_size
+    return indices.cpu().numpy() if copy_to_host is None else copy_to_host(indices)
 
 
 def kv_to_page_num(num_kv_indices: int, page_size: int):
