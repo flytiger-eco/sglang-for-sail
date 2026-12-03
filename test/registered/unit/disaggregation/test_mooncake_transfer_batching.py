@@ -556,6 +556,54 @@ class TestMooncakeDescriptorReadback(CustomTestCase):
 
 
 class TestMooncakeEarlySend(unittest.TestCase):
+    def test_computed_staging_reserves_last_grid_and_fences_the_worker(self):
+        from sglang.srt.disaggregation import prefill
+
+        scheduler = MagicMock(transfer_backend=prefill.TransferBackend.MOONCAKE)
+        req = SimpleNamespace(
+            origin_input_ids=range(448 + 16384),
+            disagg_decode_prefix_len=448,
+            start_send_idx=448,
+            disagg_kv_sender=MagicMock(),
+            pending_bootstrap=False,
+            discard_output_reason=None,
+            to_finish=None,
+            finished_reason=None,
+        )
+        req.disagg_kv_sender.kv_mgr.get_staging_grid_tokens.return_value = 8192
+        scheduler._send_early_staging_chunk = prefill.SchedulerDisaggregationPrefillMixin._send_early_staging_chunk.__get__(
+            scheduler
+        )
+        scheduler.send_kv_chunk.return_value = True
+        send = prefill.SchedulerDisaggregationPrefillMixin.maybe_send_computed_staging_chunk
+        with (
+            patch.object(
+                prefill, "get_parallel", return_value=SimpleNamespace(pp_size=1)
+            ),
+            patch.object(torch.cuda, "Event") as event,
+        ):
+            self.assertFalse(send(scheduler, req, 448 + 8191))
+            req.pending_bootstrap = True
+            self.assertFalse(send(scheduler, req, len(req.origin_input_ids)))
+            req.pending_bootstrap = False
+            self.assertTrue(send(scheduler, req, len(req.origin_input_ids)))
+            scheduler.send_kv_chunk.assert_called_once_with(
+                req, last_chunk=False, end_idx=448 + 8192
+            )
+            event.return_value.record.assert_called_once_with(scheduler.forward_stream)
+            self.assertIs(
+                req.disagg_kv_sender._early_send_wait_event, event.return_value
+            )
+            req.start_send_idx = 448 + 8192
+            self.assertFalse(send(scheduler, req, len(req.origin_input_ids)))
+            event.assert_called_once()
+
+            req.start_send_idx = 448
+            req.has_early_staging_send = False
+            scheduler.send_kv_chunk.return_value = False
+            self.assertFalse(send(scheduler, req, len(req.origin_input_ids)))
+            self.assertFalse(req.has_early_staging_send)
+
     def test_cpu_descriptors_do_not_initialize_cuda(self):
         sender = object.__new__(MooncakeKVSender)
         indices = torch.arange(16)

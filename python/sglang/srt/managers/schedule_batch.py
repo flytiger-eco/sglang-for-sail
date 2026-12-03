@@ -1383,6 +1383,10 @@ class Req(ReqDllmMixin):
         # At-rest device-resident prefix end, snapshotted on the request's
         # first prefill batch; the cached-prefix early-send never goes past it.
         self.early_send_prefix_end: Optional[int] = None
+        self.has_early_staging_send = False
+        # Set when a request's output must be discarded (e.g. external KV load
+        # failure); sail has no such path yet, so it stays None.
+        self.discard_output_reason: Optional[FINISH_ABORT] = None
         self.metadata_buffer_index: int = -1
         self.expected_kv_checksum: int = 0
         # Used in overlap sequence to signal that an optimistic request should

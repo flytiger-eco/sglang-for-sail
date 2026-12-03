@@ -779,6 +779,11 @@ def staging_grid_tokens(chunked_prefill_size: Optional[int], page_size: int) -> 
     return max(1, cps // page_size) * page_size
 
 
+def aligned_staging_end(end: int, base: int, grid_tokens: int) -> int:
+    """Last complete staging boundary at or before the non-final send end."""
+    return base + (end - base) // grid_tokens * grid_tokens
+
+
 def compute_grid_segments(
     start_idx: int, end_idx: int, base: int, grid_tokens: int
 ) -> List[Tuple[int, int]]:

@@ -1,3 +1,4 @@
+import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -289,6 +290,29 @@ def test_sampling_mask_abort_preserves_error_and_releases_once(
     )
     scheduler.output_streamer.stream_output.assert_called_once_with([req], False)
     scheduler.send_kv_chunk.assert_not_called()
+
+
+class TestPrefillEarlyStagingRows(unittest.TestCase):
+    def test_early_data_keeps_source_pages_until_transfer_finishes(self):
+        scheduler = _Scheduler()
+        scheduler.cache_unfinished_disagg_prefill = Mock()
+        req = _Req(inflight_middle_chunks=0)
+        req.pending_bootstrap = False
+        req.to_finish = None
+        req.finished_reason = None
+        req.extend_end = len(req.origin_input_ids)
+        req.prefix_len = 0
+        req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
+        result = _result()
+        result.early_staging_rows = frozenset({0})
+
+        scheduler.process_batch_result_disagg_prefill(_batch(req), result)
+
+        scheduler.cache_unfinished_disagg_prefill.assert_not_called()
+        self.assertEqual(req.prefix_len, req.extend_end)
+        self.assertIn(req, scheduler.disagg_prefill_inflight_queue)
+        scheduler.send_kv_chunk.assert_called_once()
+        self.assertTrue(scheduler.send_kv_chunk.call_args.kwargs.get("last_chunk"))
 
 
 if __name__ == "__main__":
