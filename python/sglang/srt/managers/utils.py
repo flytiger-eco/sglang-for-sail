@@ -147,6 +147,12 @@ class GenerationBatchResult:
     fpm_end_event: Optional[torch.cuda.Event] = None
 
     auxiliary_host_output: Optional[HostAuxiliaryOutput] = None
+    # All final prompts had KV submitted by an early-staging sender.
+    early_staging_sent: bool = False
+    # Unsent terminal rows whose only outstanding eligibility check is bootstrap.
+    early_staging_pending_rows: tuple[int, ...] = ()
+    # Early staging can still be reading these batch rows when the result retires.
+    early_staging_rows: frozenset[int] = frozenset()
 
     @property
     def has_sampled_token_ids(self) -> bool:
