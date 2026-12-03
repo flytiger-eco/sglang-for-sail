@@ -1845,8 +1845,8 @@ def prepare_abort(req: Req, error_message: str, status_code=None):
         req.logprob.input_token_ids_logprobs_idx = []
 
 
-def is_unadmitted_reject(req: Req) -> bool:
-    """A request rejected at intake, before it acquired anything.
+def is_unadmitted_request(req: Req) -> bool:
+    """Whether the request is at intake and has no previously acquired resources.
 
     A preempted or resumed request can also carry a pending abort -- "Abort
     method 3" marks a *running* request and `filter_batch` does not drop it,
@@ -1865,13 +1865,17 @@ def is_unadmitted_reject(req: Req) -> bool:
     `is_rebootstrap` parameters as well, since they state the caller's intent
     rather than inferring it.
     """
-    return is_aborted(req) and not (
+    return not (
         req.is_retracted
         or req.kv.holds_kv
         or req.kv.holds_mamba
         or req.metadata_buffer_index >= 0
         or req.kv.retraction_backup is not None
     )
+
+
+def is_unadmitted_reject(req: Req) -> bool:
+    return is_aborted(req) and is_unadmitted_request(req)
 
 
 def is_aborted(req: Req) -> bool:

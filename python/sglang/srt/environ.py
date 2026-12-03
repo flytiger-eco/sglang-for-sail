@@ -724,6 +724,7 @@ class Envs:
     # Radix and sparse KV caches
     # ===================================================================
     SGLANG_RADIX_FORCE_MISS = EnvBool(False)
+    SGLANG_ENABLE_WAITING_PREFIX_REFRESH = EnvBool(True)
     SGLANG_CHUNKED_PREFIX_CACHE_THRESHOLD = EnvInt(8192)
     SGLANG_MAX_KV_CHUNK_CAPACITY = EnvInt(128 * 1024)
     # Kill-switch for the shared-index (IndexShare) swap-in prefetch

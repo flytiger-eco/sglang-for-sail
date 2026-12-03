@@ -207,6 +207,9 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
         cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
         cache.cache_controller = SimpleNamespace(write_policy=write_policy)
         queue.scheduler = SimpleNamespace(
+            policy=MagicMock(),
+            forward_ct=0,
+            waiting_queue=[],
             attn_cp_cpu_group=None,
             attn_tp_cpu_group=None,
             tree_cache=cache,

@@ -717,6 +717,13 @@ class PrefillBootstrapQueue:
             else:
                 remaining.append(req)
         self.queue = remaining
+        if self.queue:
+            self.scheduler.policy.refresh_bootstrap_prefixes(
+                self.queue,
+                self.scheduler.waiting_queue,
+                bootstrapped_reqs,
+                self.scheduler.forward_ct,
+            )
         if return_failed_reqs is False:
             return bootstrapped_reqs
         else:
