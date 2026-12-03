@@ -11,6 +11,8 @@ import numpy.typing as npt
 from sglang.srt.server_args import ServerArgs
 
 if TYPE_CHECKING:
+    import torch
+
     from sglang.srt.disaggregation.utils import DisaggregationMode
 
 
@@ -155,6 +157,15 @@ class BaseKVManager(ABC):
 
 
 class BaseKVSender(ABC):
+    def copy_transfer_indices_to_host(self, indices: torch.Tensor) -> np.ndarray:
+        """Stage indices produced on the current stream for this sender.
+
+        Queued backends may defer readiness until their worker consumes the
+        descriptors. Callers may only count/basic-slice the returned array;
+        reading values requires the sender's completion barrier.
+        """
+        return indices.cpu().numpy()
+
     @abstractmethod
     def __init__(
         self,

@@ -403,17 +403,18 @@ class TreeComponent(ABC):
         node: UnifiedTreeNode,
         prefix_len: int,
         total_prefix_len: int,
-        value_slice: torch.Tensor,
+        value: torch.Tensor,
         params: InsertParams,
         result: InsertResult,
         cache_actions: list[CacheAction | ComponentAction],
     ) -> int:
         """Called per-node when an insert's key overlaps an existing node.
-        Returns the index within value_slice from which this component
-        consumed (took ownership of) the underlying KV pool slots.
+        ``value`` contains the complete insert, so consumers slice it only
+        when they need to adopt incoming slots. Returns the node-relative index
+        from which this component took ownership of the underlying KV pool slots.
         Returns prefix_len if nothing was consumed (default).
         _insert_helper uses this to free only the non-consumed duplicate
-        portion: value_slice[dup_start:consumed_from]."""
+        portion of the node's incoming values."""
         return prefix_len
 
     def recover_after_unevict(

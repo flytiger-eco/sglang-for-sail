@@ -107,6 +107,10 @@ class GenerationBatchResult:
     # relay path: forward stream -> next step forward
     next_draft_input: Optional[SpecInput] = None
 
+    # PD prefill seed readback; GPU next_draft_input remains owned by the relay.
+    draft_hidden_states_cpu: Optional[torch.Tensor] = None
+    draft_dsa_topk_indices_cpu: Optional[torch.Tensor] = None
+
     # PP+spec: tail-drafted chain tokens (flat bs*num_draft_tokens, root =
     # bonus) for the NEXT verify round, relayed last stage -> all stages,
     # with the tree topology the tokens were arranged by (parent_list and
@@ -154,7 +158,12 @@ class GenerationBatchResult:
         return self.num_correct_drafts + batch_size * self.num_non_draft_tokens_per_req
 
     @torch.profiler.record_function("copy_result_to_cpu")
-    def copy_to_cpu(self, return_logprob: bool, return_hidden_states: bool = True):
+    def copy_to_cpu(
+        self,
+        return_logprob: bool,
+        return_hidden_states: bool = True,
+        copy_draft_input: bool = False,
+    ):
         """Copy tensors to CPU in overlap scheduling.
         Only the tensors which are needed for processing results are copied,
         e.g., next_token_ids, logits outputs
@@ -188,6 +197,15 @@ class GenerationBatchResult:
                 self.logits_output.hidden_states
             )
         self.next_token_ids = _async_d2h(self.next_token_ids)
+
+        if copy_draft_input and self.next_draft_input is not None:
+            draft_input = self.next_draft_input
+            if draft_input.hidden_states is not None:
+                self.draft_hidden_states_cpu = _async_d2h(draft_input.hidden_states)
+            if draft_input.dsa_topk_indices is not None:
+                self.draft_dsa_topk_indices_cpu = _async_d2h(
+                    draft_input.dsa_topk_indices
+                )
 
         if self.accept_lens is not None:
             self.accept_lens = _async_d2h(self.accept_lens)

@@ -74,6 +74,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.common import async_d2h
 from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
@@ -3197,6 +3198,21 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
             self.kv_mgr._send_prealloc_abort_ack(
                 ip, port, self.bootstrap_room, pair_key
             )
+
+    def copy_transfer_indices_to_host(self, indices: torch.Tensor) -> np.ndarray:
+        if indices.device.type != "cuda":
+            return super().copy_transfer_indices_to_host(indices)
+        stream = torch.cuda.current_stream(indices.device)
+        previous_ready = getattr(self, "_early_send_wait_event", None)
+        if previous_ready is not None:
+            stream.wait_event(previous_ready)
+        host = async_d2h(indices)
+        ready = torch.cuda.Event()
+        ready.record(stream)
+        self._early_send_wait_event = ready
+        # send() only counts/slices these descriptors. The transfer worker waits
+        # before reading values; the NumPy view keeps the pinned tensor alive.
+        return host.numpy()
 
     @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
     def send(

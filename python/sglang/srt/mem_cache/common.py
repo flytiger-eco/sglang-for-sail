@@ -40,8 +40,14 @@ class RetractionBackup(NamedTuple):
     mamba_cpu: Any = None
 
 
-def kv_to_page_indices(kv_indices: torch.Tensor, page_size: int) -> np.ndarray:
-    return (kv_indices[::page_size] // page_size).cpu().numpy()
+def kv_to_page_indices(
+    kv_indices: torch.Tensor,
+    page_size: int,
+    *,
+    copy_to_host: Optional[Callable[[torch.Tensor], np.ndarray]] = None,
+) -> np.ndarray:
+    indices = kv_indices[::page_size] // page_size
+    return indices.cpu().numpy() if copy_to_host is None else copy_to_host(indices)
 
 
 def kv_to_page_num(num_kv_indices: int, page_size: int):

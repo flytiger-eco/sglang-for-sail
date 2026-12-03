@@ -16,6 +16,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestOutcome,
 )
 from sglang.srt.runtime_context import get_context
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
@@ -215,6 +216,28 @@ def test_aborted_result_releases_mamba_allocated_before_kv():
     scheduler.tree_cache.req_to_token_pool.mamba_allocator.free.assert_called_once()
     assert req.kv.mamba_pool_idx is None
     scheduler.output_streamer.stream_output.assert_called_once_with([req], False)
+
+
+@pytest.mark.parametrize("middle", [False, True])
+@patch("sglang.srt.disaggregation.prefill.release_kv_cache", side_effect=_free_req)
+def test_aborted_draft_seed_is_not_read_back(release_kv_cache, middle):
+    scheduler = _Scheduler()
+    scheduler.spec_algorithm = SpeculativeAlgorithm.EAGLE
+    req = _Req(inflight_middle_chunks=int(middle))
+    req.extend_end = 50
+    draft_input = SimpleNamespace(hidden_states=Mock(), dsa_topk_indices=Mock())
+    draft_input.hidden_states.to.side_effect = AssertionError("unused seed readback")
+    draft_input.dsa_topk_indices.to.side_effect = AssertionError("unused seed readback")
+    batch = _batch(req)
+    batch.spec_info = draft_input
+    result = _result()
+    result.next_draft_input = draft_input
+
+    scheduler.process_batch_result_disagg_prefill(batch, result)
+
+    draft_input.hidden_states.to.assert_not_called()
+    draft_input.dsa_topk_indices.to.assert_not_called()
+    release_kv_cache.assert_called_once()
 
 
 @pytest.mark.parametrize("transport_error", [False, True])

@@ -1337,6 +1337,95 @@ fn insert_overlap_boundary_at_the_node_start_recovers_the_whole_node() {
 }
 
 #[test]
+fn insert_overlap_nonzero_cursor_preserves_recovery_and_duplicate_ranges() {
+    // Protected prefix and SWA eviction both end inside the second node.
+    // Their offsets must remain node-relative while slicing the full input.
+    for (live_swa, locked_full) in [(true, false), (false, false), (false, true)] {
+        let mut tc = swa_core(/* window = */ 8, /* page_size = */ 1);
+        tc.insert(&insert_params_swa(&vec![1, 2, 3], &[10, 11, 12], 0, 0));
+        tc.insert(&insert_params_swa(
+            &vec![1, 2, 3, 4, 5, 6, 7],
+            &[10, 11, 12, 13, 14, 15, 16],
+            3,
+            0,
+        ));
+        let root = tc.arena.root();
+        let a = child_of(&tc, root, &[1]);
+        let b = child_of(&tc, a, &[4]);
+        if live_swa {
+            tc.set_component_device_value(
+                tc.arena.node(b).id,
+                SWA,
+                Tensor::from_slice(&[50i64, 51, 52, 53]),
+            )
+            .expect("live test node");
+        }
+        if locked_full {
+            tc.arena
+                .node_mut(b)
+                .set_lock_ref_(ValueSlotIdx::device(FULL), 1);
+        }
+        let result = tc.insert(&insert_params_swa(
+            &vec![1, 2, 3, 4, 5, 6, 7],
+            &[20, 21, 22, 23, 24, 25, 26],
+            /* prev_prefix_len = */ 4,
+            /* swa_evicted_seqlen = */ 5,
+        ));
+        assert_eq!(result.prefix_len, 7);
+        let mut full_only = Vec::new();
+        let mut both = Vec::new();
+        let mut recovered = Vec::new();
+        for action in &result.cache_actions {
+            match action {
+                CacheAction::FreeDeviceKVFullOnly(values) => {
+                    for value in values {
+                        full_only.extend(Vec::<i64>::try_from(value).unwrap());
+                    }
+                }
+                CacheAction::FreeDeviceKV(values) => {
+                    for value in values {
+                        both.extend(Vec::<i64>::try_from(value).unwrap());
+                    }
+                }
+                CacheAction::SwaRebuild { source_value, .. } => {
+                    assert!(!locked_full);
+                    recovered.extend(Vec::<i64>::try_from(source_value).unwrap());
+                }
+                CacheAction::RecoverSwaWithLockedFull {
+                    kept_full,
+                    incoming_full,
+                    ..
+                } => {
+                    assert!(locked_full);
+                    assert!(kept_full.equal(&Tensor::from_slice(&[15i64, 16])));
+                    recovered.extend(Vec::<i64>::try_from(incoming_full).unwrap());
+                }
+                _ => panic!(
+                    "unexpected action: {:?}",
+                    action_kinds(&result.cache_actions)
+                ),
+            }
+        }
+        if live_swa {
+            assert_eq!(full_only, vec![24]);
+            assert_eq!(both, vec![25, 26]);
+            assert!(recovered.is_empty());
+        } else {
+            assert_eq!(
+                full_only,
+                if locked_full {
+                    vec![24]
+                } else {
+                    vec![15, 16, 24]
+                }
+            );
+            assert!(both.is_empty());
+            assert_eq!(recovered, vec![25, 26]);
+        }
+    }
+}
+
+#[test]
 fn insert_overlap_straddling_a_second_level_node_recovers_the_tail() {
     let mut tc = swa_core(/* window = */ 8, /* page_size = */ 1);
     tc.insert(&insert_params_swa(&vec![1, 2, 3], &[10, 11, 12], 0, 0));
