@@ -111,6 +111,8 @@ _is_npu = is_npu()
 
 def should_force_retry(req: Req) -> bool:
     """Test hook to force a request into optimistic prefill retry."""
+    if getattr(req, "retain_bootstrap_kv", False):
+        return False
     retry_prob = envs.SGLANG_TEST_FORCE_OPTIMISTIC_PREFILL_RETRY_PROB.get()
     # Force only before/during the first attempt (count is 1 while it runs).
     if retry_prob <= 0 or req.prefill_attempt_count > 1 or req.is_retracted:
@@ -195,6 +197,24 @@ class PrefillBootstrapQueue:
         )
         self.transfer_backend = transfer_backend
         self.bootstrap_overlap = envs.SGLANG_DISAGG_BOOTSTRAP_OVERLAP.get()
+        self.pp_poll_sync_work_list: List = []
+        self.retained_bootstrap_overlap = (
+            envs.SGLANG_DISAGG_RETAINED_BOOTSTRAP_OVERLAP.get()
+        )
+        if self.retained_bootstrap_overlap:
+            if (
+                parallel.tp_size != 1
+                or parallel.pp_size != 1
+                or transfer_backend != TransferBackend.MOONCAKE
+                or envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+                or get_parallel().enable_prefill_context_parallel
+                or get_disagg().optimistic_prefill_attempts != 0
+                or draft_token_to_kv_pool is not None
+            ):
+                raise ValueError(
+                    "Retained bootstrap overlap requires TP1/PP1 Mooncake, "
+                    "no staging/CP/draft, and optimistic_prefill_attempts=0"
+                )
         if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
             if self.is_mla_backend:
                 raise RuntimeError(
@@ -441,6 +461,50 @@ class PrefillBootstrapQueue:
         assert req.metadata_buffer_index is not None
         return True
 
+    def can_retain_bootstrap(self, req: Req) -> bool:
+        """Admit one early request only into an otherwise idle scheduler.
+
+        Keep ample reclaimable capacity for its entire prompt and Mamba state.
+        PrefillAdder remains authoritative for admission. No cache consistency,
+        metadata or transfer-completion gate is bypassed by this mode.
+        """
+        if not getattr(self, "retained_bootstrap_overlap", False) or req.is_retracted:
+            return False
+        if req.bootstrap_host == FAKE_BOOTSTRAP_HOST:
+            return False
+        scheduler = self.scheduler
+        if (
+            _uses_write_through_cache(scheduler.tree_cache)
+            and req.swa_branching_seqlen is not None
+            and req.swa_branching_seqlen > req.kv.cache_protected_len
+        ):
+            return False
+        if (
+            scheduler.waiting_queue
+            or scheduler.chunked_req is not None
+            or scheduler.disagg_prefill_inflight_queue
+            or scheduler.running_batch.reqs
+            or (scheduler.last_batch is not None and scheduler.last_batch.reqs)
+        ):
+            return False
+        allocator = scheduler.token_to_kv_pool_allocator
+        slot_cost = getattr(allocator, "mamba_slot_full_token_cost", lambda: 0)()
+        # Match PrefillAdder's free + evictable accounting. Free-only accounting
+        # silently disables overlap once a healthy prefix cache becomes warm.
+        # Locked/in-flight write-through entries are NOT evictable; normal
+        # cache admission/eviction remains responsible for honoring those locks.
+        required = 2 * (len(req.origin_input_ids) + slot_cost + allocator.page_size)
+        tree = scheduler.tree_cache
+        reclaimable = allocator.available_size() + tree.full_evictable_size()
+        if reclaimable < required:
+            return False
+        mamba = getattr(allocator, "mamba_allocator", None)
+        if mamba is not None:
+            slots = mamba.schedulable_available_size() + tree.mamba_evictable_size()
+            if slots < 2:
+                return False
+        return scheduler.req_to_token_pool.available_size() >= 2
+
     def finalize_bootstrap(self, req: Req) -> bool:
         """Initialize the sender after bootstrap completes.
         Returns False if no metadata buffer is available (non-terminal)."""
@@ -514,6 +578,10 @@ class PrefillBootstrapQueue:
         bootstrapped_reqs = []
         failed_reqs = []
         indices_to_remove = set()
+        # Admission is published to scheduler.waiting_queue after this poll.
+        # Keep the one-request limit local to the poll; retaining a Req here
+        # would leave a stale guard when a queued request is cancelled.
+        retained_admitted = False
 
         if len(self.queue) == 0:
             if return_failed_reqs is False:
@@ -554,9 +622,11 @@ class PrefillBootstrapQueue:
                 indices_to_remove.add(i)
                 failed_reqs.append(req)
             elif poll == KVPoll.Bootstrapping:
+                retained = not retained_admitted and self.can_retain_bootstrap(req)
                 if (
                     (
-                        self.bootstrap_overlap
+                        retained
+                        or self.bootstrap_overlap
                         or req.prefill_attempt_count
                         < get_disagg().optimistic_prefill_attempts
                     )
@@ -569,7 +639,13 @@ class PrefillBootstrapQueue:
                 ):
                     if not self.ensure_metadata_buffer(req):
                         continue  # no more metadata buffer
-                    if not self.bootstrap_overlap:
+                    if retained:
+                        req.retain_bootstrap_kv = True
+                        retained_admitted = True
+                        logger.info(
+                            "Retained bootstrap overlap admitted rid=%s", req.rid
+                        )
+                    if retained or not self.bootstrap_overlap:
                         req.prefill_attempt_count += 1
                     bootstrapped_reqs.append(req)
                     indices_to_remove.add(i)
@@ -1492,7 +1568,8 @@ class SchedulerDisaggregationPrefillMixin:
                     # bootstrap failed
                     self.chunked_req = None
                 elif (
-                    self.has_bootstrapped_waiting_req()
+                    not getattr(req, "retain_bootstrap_kv", False)
+                    and self.has_bootstrapped_waiting_req()
                     and not self.disagg_prefill_bootstrap_queue.bootstrap_overlap
                 ):
                     # optimistic request yields to waiting requests
