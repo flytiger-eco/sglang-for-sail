@@ -1046,6 +1046,10 @@ class SchedulerDisaggregationPrefillMixin:
     def event_loop_overlap_disagg_prefill(self: Scheduler) -> None:
         self.result_queue = deque()
         early_staging = self._early_staging_enabled()
+        prioritize_staged_tail = (
+            early_staging
+            and envs.SGLANG_DISABLE_CONSECUTIVE_PREFILL_OVERLAP.get()
+        )
         batch_result_completion_status = torch.empty(
             1, dtype=torch.int32, device="cpu"
         )
@@ -1108,7 +1112,22 @@ class SchedulerDisaggregationPrefillMixin:
                             and copy_ready is not None
                         ):
                             self._record_early_staging_result(previous, result)
-                        if copy_ready and result.early_staging_sent:
+                        # False means every rank has submitted its copy. A
+                        # tail-priority result can wait on that producer; a
+                        # delayed sample (None) still needs scheduler progress.
+                        wait_for_copy = (
+                            prioritize_staged_tail and copy_ready is False
+                        )
+                        if result.early_staging_sent and (
+                            copy_ready or wait_for_copy
+                        ):
+                            if prioritize_staged_tail:
+                                self._synchronize_staged_prefill_copy(
+                                    result.copy_done, batch_result_completion_status
+                                )
+                                result.early_staging_synchronized_copy = (
+                                    result.copy_done
+                                )
                             self.result_queue.popleft()
                             self.process_batch_result(previous, result)
                             # An optimistic request can finish before its room
@@ -1337,6 +1356,28 @@ class SchedulerDisaggregationPrefillMixin:
         rid, end = getattr(self, "_prefill_last_scheduled_chunk", (None, 0))
         return end if cr is not None and cr.rid == rid else 0
 
+    def _synchronize_staged_prefill_copy(
+        self: Scheduler, copy_done, status: torch.Tensor
+    ) -> None:
+        if self.tp_size == 1:
+            copy_done.synchronize()
+            return
+        # A submitted host copy can still fail. All ranks must converge before
+        # any sender publishes terminal metadata or enters the next forward.
+        error = None
+        try:
+            copy_done.synchronize()
+        except Exception as exc:
+            error = exc
+        status.fill_(int(error is None))
+        torch.distributed.all_reduce(
+            status, op=torch.distributed.ReduceOp.MIN, group=self.tp_cpu_group
+        )
+        if error is not None:
+            raise error
+        if not status.item():
+            raise RuntimeError("Prefill result copy failed on another TP rank")
+
     def process_batch_result_disagg_prefill(
         self: Scheduler,
         batch: ScheduleBatch,
@@ -1360,8 +1401,12 @@ class SchedulerDisaggregationPrefillMixin:
             result.copy_done,
         )
 
-        if copy_done is not None:
+        if (
+            copy_done is not None
+            and copy_done is not result.early_staging_synchronized_copy
+        ):
             copy_done.synchronize()
+        result.early_staging_synchronized_copy = None
         if envs.SGLANG_PREFILL_GPU_PENDING_LOAD.get():
             getattr(self, "_prefill_active_token_batches", {}).pop(id(result), None)
             self.publish_load_snapshot(force=True)
