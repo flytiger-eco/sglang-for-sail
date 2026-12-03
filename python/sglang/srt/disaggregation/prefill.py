@@ -40,6 +40,7 @@ from sglang.srt.disaggregation.checksum import (
 )
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.common.staging_buffer import (
+    aligned_staging_end,
     compute_grid_segments,
     staging_grid_tokens,
 )
@@ -870,9 +871,156 @@ class SchedulerDisaggregationPrefillMixin:
             # Update last_batch
             self.last_batch = batch
 
+    def _early_staging_enabled(self: Scheduler) -> bool:
+        if (
+            not self.enable_staging
+            or not envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get()
+        ):
+            return False
+        parallel = get_parallel()
+        return (
+            self.transfer_backend == TransferBackend.MOONCAKE
+            and parallel.attn_dp_size == 1
+            and parallel.pp_size == 1
+        )
+
+    def _record_early_staging_result(
+        self: Scheduler, batch: ScheduleBatch, result: GenerationBatchResult
+    ) -> bool:
+        retry_rows = result.early_staging_pending_rows
+        if retry_rows:
+            # Row indices were captured before preparing B could advance a
+            # shared middle request. Poll the same ordered owners on all ranks.
+            finals = [(i, batch.reqs[i]) for i in retry_rows]
+            polls = poll_and_all_reduce_attn_cp_tp_group(
+                [req.disagg_kv_sender for _, req in finals],
+                self.attn_cp_cpu_group,
+                self.attn_tp_cpu_group,
+            )
+            for (_, req), poll in zip(finals, polls):
+                if (
+                    poll == KVPoll.WaitingForInput
+                    and req.pending_bootstrap
+                    and not should_force_retry(req)
+                    and not is_aborted(req)
+                    and req.discard_output_reason is None
+                ):
+                    # Only bind the sender. Checkpoint, failure cleanup and the
+                    # terminal send still belong to the result/inflight path.
+                    self.disagg_prefill_bootstrap_queue.finalize_bootstrap(req)
+        else:
+            finals = [
+                (i, req)
+                for i, req in enumerate(batch.reqs)
+                if req.extend_end == len(req.origin_input_ids)
+            ]
+        if not finals:
+            return False
+        sent = []
+        defer_checkpoint = []
+        cannot_retry = []
+        for _, req in finals:
+            streaming = bool(req.session and req.session.streaming)
+            sent_now = not streaming and self.maybe_send_computed_staging_chunk(
+                req, req.extend_end
+            )
+            sent.append(req.has_early_staging_send)
+            defer_checkpoint.append(sent_now)
+            cannot_retry.append(
+                not req.pending_bootstrap
+                or streaming
+                or isinstance(req.disagg_kv_sender, FakeKVSender)
+            )
+        if self.tp_size > 1:
+            flags = torch.tensor(
+                [sent, defer_checkpoint, cannot_retry], dtype=torch.int32, device="cpu"
+            )
+            torch.distributed.all_reduce(
+                flags, op=torch.distributed.ReduceOp.MAX, group=self.tp_cpu_group
+            )
+            sent, defer_checkpoint, cannot_retry = flags.tolist()
+        result.early_staging_sent = all(sent)
+        deferred = frozenset(
+            i for (i, _), defer in zip(finals, defer_checkpoint) if defer
+        )
+        result.early_staging_rows = (
+            result.early_staging_rows | deferred if retry_rows else deferred
+        )
+        # Retry once, and only if every remaining row can still qualify.
+        result.early_staging_pending_rows = ()
+        if not retry_rows and all(
+            done or not blocked for done, blocked in zip(sent, cannot_retry)
+        ):
+            result.early_staging_pending_rows = tuple(
+                i for (i, _), done in zip(finals, sent) if not done
+            )
+        return result.early_staging_sent
+
+    def _can_publish_before_next_prefill(
+        self: Scheduler,
+        previous: ScheduleBatch,
+        batch: ScheduleBatch,
+        status: torch.Tensor,
+    ) -> bool:
+        middle = self.last_batch.chunked_req
+        if middle is None:
+            return all(
+                req.inflight_middle_chunks <= 0 for req in previous.reqs
+            ) and set(previous.reqs).isdisjoint(batch.reqs)
+        if not self.last_batch.contains_last_prefill_chunk:
+            return False
+        safe = self._can_retire_mixed_prefill(previous, batch, middle)
+        if self.tp_size == 1:
+            return safe
+        status.fill_(int(safe))
+        torch.distributed.all_reduce(
+            status, op=torch.distributed.ReduceOp.MIN, group=self.tp_cpu_group
+        )
+        return bool(status.item())
+
+    def _can_retire_mixed_prefill(
+        self: Scheduler, previous: ScheduleBatch, batch: ScheduleBatch, middle: Req
+    ) -> bool:
+        # B has already updated extend_end on the shared middle request.
+        # tmp_end_idx still identifies the data produced by A.
+        active = set(batch.reqs)
+        if (
+            middle not in previous.reqs
+            or middle not in active
+            or middle.inflight_middle_chunks <= 0
+            or not middle.kv.holds_kv
+            or middle.is_retracted
+            or middle.finished()
+            or is_aborted(middle)
+            or middle.discard_output_reason is not None
+            or middle.pending_bootstrap
+            or middle.tmp_end_idx is None
+            or middle.tmp_end_idx <= 0
+            or middle.extend_end is None
+            or middle.extend_end <= middle.tmp_end_idx
+            or isinstance(middle.disagg_kv_sender, FakeKVSender)
+        ):
+            return False
+        finals = [req for req in previous.reqs if req is not middle]
+        if not finals or not all(
+            req.inflight_middle_chunks <= 0 and req not in active for req in finals
+        ):
+            return False
+        # Only request-owned pages not yet sent could be remapped by a later
+        # checkpoint. The final token and Mamba state belong to a later result.
+        grid = middle.disagg_kv_sender.kv_mgr.get_staging_grid_tokens()
+        end = aligned_staging_end(
+            middle.tmp_end_idx, middle.disagg_decode_prefix_len, grid
+        )
+        return end <= max(middle.start_send_idx, middle.kv.cache_protected_len)
+
     @torch.no_grad()
     def event_loop_overlap_disagg_prefill(self: Scheduler) -> None:
         self.result_queue = deque()
+        early_staging = self._early_staging_enabled()
+        batch_result_completion_status = torch.empty(
+            1, dtype=torch.int32, device="cpu"
+        )
 
         while True:
             if self.gracefully_exit:
@@ -899,18 +1047,54 @@ class SchedulerDisaggregationPrefillMixin:
             self.cur_batch_for_debug = batch
 
             # Launch the current batch
+            published_early = False
             if batch:
                 if self.enable_staging:
                     self.maybe_prefetch_staging_for_batch(batch)
+                if (
+                    early_staging
+                    and self.last_batch
+                    and batch.forward_mode.is_extend()
+                ):
+                    previous, result = self.result_queue[0]
+                    inflight_before_result = len(self.disagg_prefill_inflight_queue)
+                    # Publish A after preparing B, before the next forward
+                    # takes the scheduler thread away from its final send.
+                    if (
+                        previous.forward_mode.is_extend()
+                        and (
+                            result.early_staging_sent
+                            or result.early_staging_pending_rows
+                        )
+                        and self._can_publish_before_next_prefill(
+                            previous, batch, batch_result_completion_status
+                        )
+                        and result.copy_done is not None
+                        and result.delay_sample_func is None
+                        and (
+                            result.early_staging_sent
+                            or self._record_early_staging_result(previous, result)
+                        )
+                    ):
+                        self.result_queue.popleft()
+                        self.process_batch_result(previous, result)
+                        if (
+                            len(self.disagg_prefill_inflight_queue)
+                            > inflight_before_result
+                        ):
+                            self.process_disagg_prefill_inflight_queue()
+                        published_early = True
                 batch_result = self._run_prefill_batch_with_load(batch)
                 self._apply_war_barrier()
+                if early_staging and batch.forward_mode.is_extend():
+                    self._record_early_staging_result(batch, batch_result)
                 self.result_queue.append((batch.copy(), batch_result))
             else:
                 batch_result = None
                 self._sched_idled = True
 
             # Process the last batch
-            if self.last_batch:
+            if self.last_batch and not published_early:
                 tmp_batch, tmp_result = self.result_queue.popleft()
                 # Finish older KV transfers before waiting for this GPU result.
                 self.process_disagg_prefill_inflight_queue()
@@ -1222,7 +1406,11 @@ class SchedulerDisaggregationPrefillMixin:
                     if kv_page_indices is not None and not req.pending_bootstrap
                     else None
                 )
-                if prepared_pages is None:
+                if i in result.early_staging_rows:
+                    # The worker can still read request-owned pages. The normal
+                    # successful release checkpoints them after the final ACK.
+                    req.prefix_len = req.extend_end
+                elif prepared_pages is None:
                     self.cache_unfinished_disagg_prefill(req)
                 self.disagg_prefill_inflight_queue.append(req)
                 if self.spec_algorithm.is_eagle() and draft_input is not None:
@@ -1622,6 +1810,12 @@ class SchedulerDisaggregationPrefillMixin:
                     req.extend_range.end,
                     len(req.origin_input_ids),
                 )
+                if self._early_staging_enabled():
+                    # A later checkpoint may deduplicate and free unprotected
+                    # pages. Only the locked prefix is stable across chunks.
+                    self.maybe_send_computed_staging_chunk(
+                        req, min(req.tmp_end_idx, req.kv.cache_protected_len)
+                    )
             else:
                 self.send_kv_chunk(req)
 
@@ -1638,6 +1832,39 @@ class SchedulerDisaggregationPrefillMixin:
             last_batch.filter_batch(chunked_req_to_exclude=list(chunked_req_to_exclude))
             if last_batch.batch_size() < last_bs:
                 running_batch.batch_is_full = False
+
+    def _send_early_staging_chunk(self: Scheduler, req: Req, end: int) -> bool:
+        if not self.send_kv_chunk(req, last_chunk=False, end_idx=end):
+            return False
+        req.has_early_staging_send = True
+        return True
+
+    def maybe_send_computed_staging_chunk(self: Scheduler, req: Req, end: int) -> bool:
+        if (
+            self.transfer_backend != TransferBackend.MOONCAKE
+            or get_parallel().pp_size != 1
+            or isinstance(req.disagg_kv_sender, FakeKVSender)
+            or req.pending_bootstrap
+            or req.discard_output_reason is not None
+            or is_aborted(req)
+        ):
+            return False
+        # Mooncake infers terminality from the cumulative page count. Leave
+        # the final grid for the first token, draft seed and recurrent state.
+        grid = req.disagg_kv_sender.kv_mgr.get_staging_grid_tokens()
+        end = aligned_staging_end(
+            min(end, len(req.origin_input_ids) - 1), req.disagg_decode_prefix_len, grid
+        )
+        if end <= req.start_send_idx:
+            return False
+        # The forward stream owns the KV writes. It also needs the row mapping
+        # that checkpointing may just have rewritten on the scheduler stream.
+        with self.forward_stream_ctx:
+            self.forward_stream.wait_stream(self.schedule_stream)
+            ready = torch.cuda.Event()
+            ready.record(self.forward_stream)
+            req.disagg_kv_sender._early_send_wait_event = ready
+            return self._send_early_staging_chunk(req, end)
 
     def maybe_send_cached_prefix_chunk(self: Scheduler, req: Req) -> None:
         if not envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get():
@@ -1676,7 +1903,15 @@ class SchedulerDisaggregationPrefillMixin:
             ev = torch.cuda.Event()
             ev.record(self.forward_stream)
             req.disagg_kv_sender._early_send_wait_event = ev
-        self.send_kv_chunk(req, last_chunk=False, end_idx=cached_end)
+        if (
+            self.enable_staging
+            and self.enable_overlap
+            and self._early_staging_enabled()
+            and not isinstance(req.disagg_kv_sender, FakeKVSender)
+        ):
+            self._send_early_staging_chunk(req, cached_end)
+        else:
+            self.send_kv_chunk(req, last_chunk=False, end_idx=cached_end)
 
     def send_kv_chunk(
         self,
@@ -1685,7 +1920,7 @@ class SchedulerDisaggregationPrefillMixin:
         end_idx: Optional[int] = None,
         mamba_index: Optional[np.ndarray] = None,
         kv_page_indices: Optional[np.ndarray] = None,
-    ) -> None:
+    ) -> bool:
         computer: Optional[KvChecksumComputer] = self.kv_checksum_computer
         if last_chunk and computer is not None:
             if is_health_check_req(req):
@@ -1697,7 +1932,7 @@ class SchedulerDisaggregationPrefillMixin:
                 state_indices = state_indices_for_request(self, req, end_idx)
                 value = computer.compute(page_indices_gpu, state_indices)
             self.disagg_metadata_buffers.set_kv_checksum(req, value)
-        self._send_kv_chunk(
+        return self._send_kv_chunk(
             req,
             last_chunk=last_chunk,
             end_idx=end_idx,
@@ -1712,7 +1947,7 @@ class SchedulerDisaggregationPrefillMixin:
         end_idx: Optional[int] = None,
         mamba_index: Optional[np.ndarray] = None,
         kv_page_indices: Optional[np.ndarray] = None,
-    ) -> None:
+    ) -> bool:
         """
         Send a prefilled chunk to the decode server
         """
@@ -1746,7 +1981,7 @@ class SchedulerDisaggregationPrefillMixin:
                 start_idx,
                 end_idx,
             )
-            return
+            return False
 
         state_indices: Optional[List] = None
         if last_chunk:
@@ -1887,6 +2122,7 @@ class SchedulerDisaggregationPrefillMixin:
         else:
             segments = [(start_idx, end_idx)]
 
+        submitted = False
         for seg_start, seg_end in segments:
             is_final_segment = seg_end == end_idx
             if kv_page_indices is not None and seg_start % page_size == 0:
@@ -1912,11 +2148,12 @@ class SchedulerDisaggregationPrefillMixin:
             ):
                 continue
             send_state_indices = state_indices if segment_is_last else None
-            req.disagg_kv_sender.send(
+            accepted = req.disagg_kv_sender.send(
                 page_indices,
                 send_state_indices,
                 num_kv_tokens=seg_end - seg_start,
             )
+            submitted |= accepted is True
         req.start_send_idx = end_idx
         # A last chunk needs no entry: every `last_chunk=True` call site has
         # already put the request on `disagg_prefill_inflight_queue`.
@@ -1924,6 +2161,7 @@ class SchedulerDisaggregationPrefillMixin:
             self.disagg_prefill_pending_chunk_rids.discard(req.rid)
         else:
             self.disagg_prefill_pending_chunk_rids.add(req.rid)
+        return submitted
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:
         """Release KV cache and requeue an optimistic prefill request."""
@@ -1955,6 +2193,7 @@ class SchedulerDisaggregationPrefillMixin:
         req.tmp_end_idx = -1
         req.disagg_decode_prefix_len = 0
         req.early_send_prefix_end = None
+        req.has_early_staging_send = False
         req.hidden_states_tensor = None
         req.output_dsa_topk_indices = None
         req.pending_bootstrap = True

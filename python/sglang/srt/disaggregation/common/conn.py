@@ -1049,6 +1049,14 @@ class CommonKVManager(BaseKVManager):
         logger.debug(f"Prefill parallel info for [{bootstrap_addr}]: {info}")
         return True
 
+    def get_staging_grid_tokens(self) -> int:
+        """Transport grid shared by sender segmentation and staging metadata."""
+        from sglang.srt.disaggregation.common.staging_buffer import staging_grid_tokens
+
+        return staging_grid_tokens(
+            get_schedule().chunked_prefill_size, self.kv_args.page_size
+        )
+
     def _resolve_rank_mapping(self, info: PrefillServerInfo) -> None:
         """Compute TP/CP/PP rank mapping and store on the PrefillServerInfo object.
         Deterministic for a given (bootstrap_addr, decode engine) pair."""
