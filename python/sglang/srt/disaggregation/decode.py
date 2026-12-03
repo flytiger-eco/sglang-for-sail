@@ -56,6 +56,7 @@ from sglang.srt.disaggregation.expanded_input import (
     expanded_input_enabled,
     finalize_expanded_input_positions,
 )
+from sglang.srt.disaggregation.diagnostics import failure_counter, log_admission
 from sglang.srt.disaggregation.utils import (
     DisaggregationMode,
     KVClassType,
@@ -2156,6 +2157,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 decode_req.req.build_rebootstrap_payload(),
             )
         self._num_published_destinations += 1
+        log_admission(self.scheduler, decode_req.req, "d_target_published")
         decode_req.req.time_stats.set_decode_transfer_queue_entry_time()
 
     def _pre_alloc_host(self, decode_req: DecodeRequest) -> bool:
@@ -3150,6 +3152,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                         self.scheduler.metrics_collector.increment_transfer_failed_reqs()
                 else:
                     transferred_reqs.append(decode_req.req)
+                    log_admission(self.scheduler, decode_req.req, "d_kv_ready")
             elif poll in [
                 KVPoll.Bootstrapping,
                 KVPoll.WaitingForInput,
