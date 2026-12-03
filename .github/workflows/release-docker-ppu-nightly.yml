@@ -4,8 +4,6 @@ name: Release Docker Images Nightly (PPU)
 # repository root as the build context, published to GitHub Packages (ghcr.io)
 # with the built-in GITHUB_TOKEN. Runs on a daily schedule and can also be
 # triggered manually. Images are pushed only to ghcr.io.
-# Besides the triggering ref, the v0.5.21 and release/v0.5.23 branches are
-# also built nightly by dedicated jobs.
 on:
   # Debug aid: build on every push to this feature branch. Remove this trigger
   # once the nightly flow is validated on the default branch.
@@ -30,66 +28,7 @@ permissions:
   packages: write
 
 jobs:
-  build:
-    # GitHub-hosted runner: every address the Dockerfile reaches (PPU base
-    # image, PyPI index, source repo) is a public URL, so no self-hosted
-    # runner is required.
-    runs-on: ubuntu-latest
-    timeout-minutes: 300
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Compute image metadata
-        id: meta
-        run: |
-          set -euo pipefail
-          # ghcr.io image paths must be lowercase.
-          owner_lc=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          date_tag=$(date -u +%Y%m%d)
-          short_sha="${GITHUB_SHA::7}"
-          # Docker tags forbid "/" and some git-allowed chars, so sanitize the
-          # branch name (e.g. feat/foo -> feat-foo) before embedding it.
-          branch=$(echo "${{ github.ref_name }}" | sed 's|/|-|g; s/[^A-Za-z0-9._-]/-/g')
-          echo "image=ghcr.io/${owner_lc}/sglang-ppu-nightly" >> "$GITHUB_OUTPUT"
-          echo "tag=${branch}-${date_tag}-cuda13.0.0-sdk2.2.0-${short_sha}" >> "$GITHUB_OUTPUT"
-          echo "rolling=nightly" >> "$GITHUB_OUTPUT"
-
-      - name: Log in to GitHub Packages
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: docker/ppu.Dockerfile
-          platforms: linux/amd64
-          push: ${{ inputs.push || github.event_name != 'workflow_dispatch' }}
-          provenance: false
-          tags: |
-            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
-            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.rolling }}
-          build-args: |
-            SGLANG_BUILD_COMMIT=${{ github.sha }}
-            SGLANG_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-            SGLANG_IMAGE_TAG=${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
-
-      - name: Write image address to job summary
-        run: |
-          printf 'PPU image: `%s:%s` (rolling `%s:%s`)\n' \
-            "${{ steps.meta.outputs.image }}" "${{ steps.meta.outputs.tag }}" \
-            "${{ steps.meta.outputs.image }}" "${{ steps.meta.outputs.rolling }}" \
-            | tee -a "$GITHUB_STEP_SUMMARY"
-
   build-v0-5-21:
-    # Same flow as the build job, but always builds the v0.5.21 branch.
     runs-on: ubuntu-latest
     timeout-minutes: 300
     env:
@@ -100,10 +39,34 @@ jobs:
         with:
           ref: ${{ env.BUILD_REF }}
 
+      - name: Check for updates in the last 48 hours
+        id: updates
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const since = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+            const { stdout } = await exec.getExecOutput('git', ['rev-parse', 'HEAD']);
+            const { data: commits } = await github.rest.repos.listCommits({
+              ...context.repo,
+              sha: stdout.trim(),
+              since,
+              per_page: 1,
+            });
+            const shouldBuild = commits.length > 0;
+            core.setOutput('should_build', String(shouldBuild));
+            core.info(`Updates since ${since}: ${process.env.BUILD_REF}=${shouldBuild}`);
+            await core.summary
+              .addHeading('v0.5.21 update check', 3)
+              .addRaw(`Checking ${context.repo.owner}/${context.repo.repo} (${process.env.BUILD_REF}) commits since ${since}.\n\n`)
+              .addRaw(shouldBuild ? 'Continuing Docker build.\n' : 'Skipping Docker build: the branch has no commits in the last 48 hours.\n')
+              .write();
+
       - name: Set up Docker Buildx
+        if: steps.updates.outputs.should_build == 'true'
         uses: docker/setup-buildx-action@v3
 
       - name: Compute image metadata
+        if: steps.updates.outputs.should_build == 'true'
         id: meta
         run: |
           set -euo pipefail
@@ -123,6 +86,96 @@ jobs:
           echo "sha=${full_sha}" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GitHub Packages
+        if: steps.updates.outputs.should_build == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        if: steps.updates.outputs.should_build == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/ppu.Dockerfile
+          platforms: linux/amd64
+          push: ${{ inputs.push || github.event_name != 'workflow_dispatch' }}
+          provenance: false
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.rolling }}
+          build-args: |
+            SGLANG_BUILD_COMMIT=${{ steps.meta.outputs.sha }}
+            SGLANG_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            SGLANG_IMAGE_TAG=${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+
+      - name: Write image address to job summary
+        if: steps.updates.outputs.should_build == 'true'
+        run: |
+          printf 'PPU image: `%s:%s` (rolling `%s:%s`)\n' \
+            "${{ steps.meta.outputs.image }}" "${{ steps.meta.outputs.tag }}" \
+            "${{ steps.meta.outputs.image }}" "${{ steps.meta.outputs.rolling }}" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build-release-v1-0-0:
+    runs-on: x86-ubuntu2404-8-32
+    timeout-minutes: 90
+    env:
+      SGLANG_REPOSITORY: https://github.com/t-head/sglang-for-sail.git
+      SGLANG_REF: release/v1.0.0
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SGLANG_REF }}
+
+      - name: Pin SGLang source commit
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          commit=$(git ls-remote --exit-code "$SGLANG_REPOSITORY" "refs/heads/$SGLANG_REF" | awk '{print $1}')
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          printf 'SGLang source: `%s/tree/%s`, commit: `%s`\n' \
+            "${SGLANG_REPOSITORY%.git}" "$SGLANG_REF" "$commit" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Compute image metadata
+        id: meta
+        env:
+          SGLANG_SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          set -euo pipefail
+          # ghcr.io image paths must be lowercase.
+          owner_lc=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          date_tag=$(date -u +%Y%m%d)
+          short_sha="${SGLANG_SOURCE_COMMIT::7}"
+          # Derive SDK/CUDA versions from the same base image used by the build.
+          base_image=$(sed -n 's/^ARG PPU_BASE_IMAGE=//p' docker/ppu.Dockerfile)
+          if [[ ! "$base_image" =~ ^[^[:space:]]+:sdk([0-9]+\.[0-9]+\.[0-9]+)-[^[:space:]]*-cuda([0-9]+\.[0-9]+(\.[0-9]+)?)-[^[:space:]]+$ ]]; then
+            echo "::error::Cannot parse SDK/CUDA versions from Dockerfile PPU_BASE_IMAGE: ${base_image}"
+            exit 1
+          fi
+          sdk_version="${BASH_REMATCH[1]}"
+          cuda_version="${BASH_REMATCH[2]}"
+          # Preserve the existing three-component CUDA tag format.
+          if [[ "$cuda_version" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            cuda_version="${cuda_version}.0"
+          fi
+          echo "base_image=${base_image}" >> "$GITHUB_OUTPUT"
+          # Docker tags forbid "/" and some git-allowed chars, so sanitize the
+          # branch name (e.g. feat/foo -> feat-foo) before embedding it.
+          branch=$(echo "$SGLANG_REF" | sed 's|/|-|g; s/[^A-Za-z0-9._-]/-/g')
+          echo "image=ghcr.io/${owner_lc}/sglang-ppu-nightly" >> "$GITHUB_OUTPUT"
+          echo "tag=${branch}-${date_tag}-cuda${cuda_version}-sdk${sdk_version}-${short_sha}" >> "$GITHUB_OUTPUT"
+          echo "rolling=nightly-v1.0.0" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Packages
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -141,7 +194,12 @@ jobs:
             ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
             ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.rolling }}
           build-args: |
-            SGLANG_BUILD_COMMIT=${{ steps.meta.outputs.sha }}
+            PPU_BASE_IMAGE=${{ steps.meta.outputs.base_image }}
+            SGLANG_INSTALL_MODE=source
+            SGLANG_REPOSITORY=${{ env.SGLANG_REPOSITORY }}
+            SGLANG_REF=${{ env.SGLANG_REF }}
+            SGLANG_SOURCE_COMMIT=${{ steps.source.outputs.commit }}
+            SGLANG_BUILD_COMMIT=${{ steps.source.outputs.commit }}
             SGLANG_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
             SGLANG_IMAGE_TAG=${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
 
@@ -153,7 +211,6 @@ jobs:
             | tee -a "$GITHUB_STEP_SUMMARY"
 
   build-release-v0-5-23:
-    # Same flow as the build job, but always builds the release/v0.5.23 branch.
     runs-on: ubuntu-latest
     timeout-minutes: 300
     env:
@@ -164,10 +221,50 @@ jobs:
         with:
           ref: ${{ env.BUILD_REF }}
 
+      - name: Check for updates in the last 48 hours
+        id: updates
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const since = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+            const { stdout } = await exec.getExecOutput('git', ['rev-parse', 'HEAD']);
+            const buildSha = stdout.trim();
+            await exec.exec('git', ['cat-file', '-e', `${buildSha}:docker/ppu.Dockerfile`]);
+            const [sourceCommits, dockerfileCommits] = await Promise.all([
+              github.rest.repos.listCommits({
+                owner: 't-head',
+                repo: 'sglang-for-sail',
+                sha: process.env.BUILD_REF,
+                since,
+                per_page: 1,
+              }),
+              github.rest.repos.listCommits({
+                ...context.repo,
+                sha: buildSha,
+                path: 'docker/ppu.Dockerfile',
+                since,
+                per_page: 1,
+              }),
+            ]);
+            const sourceUpdated = sourceCommits.data.length > 0;
+            const dockerfileUpdated = dockerfileCommits.data.length > 0;
+            const shouldBuild = sourceUpdated || dockerfileUpdated;
+            core.setOutput('should_build', String(shouldBuild));
+            core.info(`Updates since ${since}: source=${sourceUpdated}, Dockerfile=${dockerfileUpdated}`);
+            await core.summary
+              .addHeading('Release v0.5.23 update check', 3)
+              .addRaw(`Checking commits since ${since}.\n\n`)
+              .addRaw(`t-head/sglang-for-sail (${process.env.BUILD_REF}): ${sourceUpdated ? 'updated' : 'unchanged'}.\n\n`)
+              .addRaw(`${context.repo.owner}/${context.repo.repo} docker/ppu.Dockerfile (${buildSha}): ${dockerfileUpdated ? 'updated' : 'unchanged'}.\n\n`)
+              .addRaw(shouldBuild ? 'Continuing Docker build.\n' : 'Skipping Docker build: neither source nor Dockerfile changed in the last 48 hours.\n')
+              .write();
+
       - name: Set up Docker Buildx
+        if: steps.updates.outputs.should_build == 'true'
         uses: docker/setup-buildx-action@v3
 
       - name: Compute image metadata
+        if: steps.updates.outputs.should_build == 'true'
         id: meta
         run: |
           set -euo pipefail
@@ -187,6 +284,7 @@ jobs:
           echo "sha=${full_sha}" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GitHub Packages
+        if: steps.updates.outputs.should_build == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -194,6 +292,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push image
+        if: steps.updates.outputs.should_build == 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -210,6 +309,7 @@ jobs:
             SGLANG_IMAGE_TAG=${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
 
       - name: Write image address to job summary
+        if: steps.updates.outputs.should_build == 'true'
         run: |
           printf 'PPU image: `%s:%s` (rolling `%s:%s`)\n' \
             "${{ steps.meta.outputs.image }}" "${{ steps.meta.outputs.tag }}" \
