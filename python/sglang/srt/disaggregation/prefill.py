@@ -130,6 +130,13 @@ def _uses_write_through_cache(cache: object) -> bool:
     )
 
 
+def _get_retained_bootstrap_max_requests() -> int:
+    limit = envs.SGLANG_DISAGG_RETAINED_BOOTSTRAP_MAX_REQUESTS.get()
+    if limit not in (1, 2):
+        raise ValueError("SGLANG_DISAGG_RETAINED_BOOTSTRAP_MAX_REQUESTS must be 1 or 2")
+    return limit
+
+
 def _transfer_start_layer(*, pool, hf_text_config) -> int:
     # Hybrid pools count all layers in start_layer, but peer KV lists contain only
     # full-attention layers, so translate to a full-attention-relative offset.
@@ -201,6 +208,7 @@ class PrefillBootstrapQueue:
         self.retained_bootstrap_overlap = (
             envs.SGLANG_DISAGG_RETAINED_BOOTSTRAP_OVERLAP.get()
         )
+        self.retained_bootstrap_max_requests = 1
         if self.retained_bootstrap_overlap:
             if (
                 parallel.tp_size != 1
@@ -215,6 +223,9 @@ class PrefillBootstrapQueue:
                     "Retained bootstrap overlap requires TP1/PP1 Mooncake, "
                     "no staging/CP/draft, and optimistic_prefill_attempts=0"
                 )
+            self.retained_bootstrap_max_requests = (
+                _get_retained_bootstrap_max_requests()
+            )
         if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
             if self.is_mla_backend:
                 raise RuntimeError(
@@ -462,7 +473,7 @@ class PrefillBootstrapQueue:
         return True
 
     def can_retain_bootstrap(self, req: Req) -> bool:
-        """Admit one early request only into an otherwise idle scheduler.
+        """Admit one early request into an otherwise compute-idle scheduler.
 
         Keep ample reclaimable capacity for its entire prompt and Mamba state.
         PrefillAdder remains authoritative for admission. No cache consistency,
@@ -482,11 +493,35 @@ class PrefillBootstrapQueue:
         if (
             scheduler.waiting_queue
             or scheduler.chunked_req is not None
-            or scheduler.disagg_prefill_inflight_queue
             or scheduler.running_batch.reqs
             or (scheduler.last_batch is not None and scheduler.last_batch.reqs)
         ):
             return False
+        inflight = scheduler.disagg_prefill_inflight_queue
+        if inflight:
+            # At most one completed retained request may remain parked while
+            # admitting the next one. Do not relax ordinary/in-progress sends.
+            # Membership is authoritative; no persistent Req/counter can outlive
+            # cancellation or transfer cleanup. Keep one admission per poll.
+            if (
+                getattr(self, "retained_bootstrap_max_requests", 1) != 2
+                or len(inflight) != 1
+                or getattr(scheduler, "result_queue", None)
+            ):
+                return False
+            parked = inflight[0]
+            if (
+                parked is req
+                or parked.rid == req.rid
+                or not getattr(parked, "retain_bootstrap_kv", False)
+                or not parked.pending_bootstrap
+                or parked.is_retracted
+                or is_aborted(parked)
+                or parked.inflight_middle_chunks != 0
+                or parked.metadata_buffer_index < 0
+                or not (parked.kv.holds_kv or parked.kv.holds_mamba)
+            ):
+                return False
         allocator = scheduler.token_to_kv_pool_allocator
         slot_cost = getattr(allocator, "mamba_slot_full_token_cost", lambda: 0)()
         # Match PrefillAdder's free + evictable accounting. Free-only accounting
