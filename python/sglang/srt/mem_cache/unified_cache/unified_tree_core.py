@@ -401,6 +401,7 @@ class _InsertWalkState(msgspec.Struct):
     phase: _InsertPhase
     node: UnifiedTreeNode
     key: RadixKey
+    # Keep the complete aligned input; total_prefix_length is the walk cursor.
     value: torch.Tensor
     params: InsertParams
     priority: int
@@ -1234,6 +1235,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def _insert_walk_step(self, state: _InsertWalkState) -> None:
         """Process one walked node, appending its barrier actions to the state."""
         key = state.key
+        cursor = state.total_prefix_length
         child_key = key.child_key(self.page_size) if len(key) else None
         if child_key not in state.node.children:
             state.phase = _InsertPhase.COMMIT
@@ -1251,7 +1253,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if node.evicted:
             self._unevict_node_on_insert(
                 node,
-                state.value[:prefix_len],
+                state.value[cursor : cursor + prefix_len],
                 session_id=state.params.session_id,
             )
             state.result.record_adopted_range(
@@ -1274,7 +1276,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     cache_actions=step_actions,
                 )
         else:
-            value_slice = state.value[:prefix_len]
             consumed_from = prefix_len
             # Let each component claim ownership of overlapping KV slots
             for component in self.components:
@@ -1282,7 +1283,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     node=node,
                     prefix_len=prefix_len,
                     total_prefix_len=state.total_prefix_length,
-                    value_slice=value_slice,
+                    value=state.value,
                     params=state.params,
                     result=state.result,
                     cache_actions=step_actions,
@@ -1293,7 +1294,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             if dup_start < consumed_from:
                 # The duplicate slice may straddle this request's own eviction
                 # floor; below it only the full side is still ours to release.
-                dup = value_slice[dup_start:consumed_from]
+                dup = state.value[cursor + dup_start : cursor + consumed_from]
                 abs_start = state.total_prefix_length + dup_start
                 swa_already_freed = min(
                     max(
@@ -1312,7 +1313,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         state.node = node
         state.total_prefix_length += prefix_len
         state.key = key[prefix_len:]
-        state.value = state.value[prefix_len:]
 
     def _insert_commit_step(self, state: _InsertWalkState) -> None:
         """Create the tail leaf and run the component commit hooks."""
@@ -1329,7 +1329,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             state.target_node = self._add_new_node(
                 state.node,
                 state.key,
-                state.value,
+                state.value[state.total_prefix_length :],
                 priority=state.priority,
                 session_id=state.params.session_id,
                 rotation_base=state.params.rotation_base,

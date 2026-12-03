@@ -30,6 +30,7 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     sparse_gqa_fwd_interface_triton_ck,
 )
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+    QSAMTPSharedSparseIndices,
     QwenSparseAttnBackend,
     QwenSparseMultiStepDraftBackend,
 )
@@ -218,7 +219,8 @@ def test_qsa_trtllm_sparse_decode_arch_gate(
 def test_qsa_sm121_resolves_kda_varlen_kernel(monkeypatch):
     resolver = qsa_backend_module._resolve_flash_attn_varlen_func
     resolver.cache_clear()
-    monkeypatch.setattr("sglang.srt.utils.is_sm121", lambda: True)
+    monkeypatch.setattr(qsa_backend_module, "is_sm121", lambda: True)
+    monkeypatch.setattr("sglang.srt.utils.is_sm90_supported", lambda: False)
 
     try:
         assert resolver() is qwen38_qsa_sm121_varlen
@@ -885,10 +887,105 @@ def test_qsa_extend_rope_matrix_uses_mrope_coordinates():
         out_cache_loc=torch.arange(num_tokens, dtype=torch.int32),
         _original_forward_mode=None,
     )
-    backend.init_forward_metadata(forward_batch)
+    from sglang.srt.runtime_context import get_context
+
+    with get_context().override_server_args(
+        attn_cp_size=1, enable_cp_tp_group_sharing=False
+    ):
+        backend.init_forward_metadata(forward_batch)
     got = backend.forward_metadata.indexer_metadata.extend_rope_matrix
     assert got is not None
     assert torch.equal(got, mrope.transpose(0, 1))
+
+
+@pytest.mark.parametrize("mrope", [False, True])
+def test_qsa_prefill_metadata_does_not_read_back_cuda_lengths(monkeypatch, mrope):
+    """Draft metadata must not wait for preceding target work on its stream.
+
+    Zero-length requests and extra physical rows must not change the packed
+    token mapping. Multimodal coordinates can exceed the sequence length.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from sglang.srt.model_executor import forward_batch_info
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.runtime_context import get_parallel
+
+    runner, pool, req_pool = _make_qsa_runner_and_pool()
+    runner.device = "cuda"
+    req_pool.req_to_token = req_pool.req_to_token.cuda()
+    backend = QwenSparseAttnBackend(runner)
+    lengths = [3, 0, 5]
+    prefixes = [4, 0, 8]
+    seq_lens = torch.tensor([7, 0, 13], dtype=torch.int32)
+    positions = torch.tensor([4, 5, 6, 8, 9, 10, 11, 12, 0, 0, 0, 0])
+    batch = SimpleNamespace(
+        batch_size=3,
+        token_to_kv_pool=pool,
+        req_to_token_pool=req_pool,
+        req_pool_indices=torch.tensor([1, 0, 3], device="cuda", dtype=torch.int32),
+        seq_lens=seq_lens.cuda(),
+        seq_lens_cpu=seq_lens,
+        forward_mode=ForwardMode.EXTEND,
+        extend_seq_lens=torch.tensor(lengths, device="cuda", dtype=torch.int32),
+        extend_seq_lens_cpu=lengths,
+        extend_prefix_lens=torch.tensor(prefixes, device="cuda", dtype=torch.int32),
+        positions=positions.cuda(),
+        mrope_positions=None,
+        input_ids=torch.zeros(12, device="cuda", dtype=torch.int32),
+        out_cache_loc=torch.arange(12, device="cuda", dtype=torch.int32),
+        attn_cp_metadata=None,
+        spec_info=SimpleNamespace(),
+        _original_forward_mode=None,
+    )
+    if mrope:
+        monkeypatch.setattr(
+            forward_batch_info,
+            "get_exec",
+            lambda: SimpleNamespace(
+                deterministic=SimpleNamespace(rl_on_policy_target=None)
+            ),
+        )
+        mm_positions = torch.arange(13).expand(3, -1) + torch.tensor(
+            [[0], [100], [200]]
+        )
+        schedule_batch = SimpleNamespace(
+            extend_lens=lengths,
+            prefix_lens=prefixes,
+            multimodal_inputs=[
+                SimpleNamespace(mrope_positions=mm_positions),
+                None,
+                SimpleNamespace(mrope_positions=mm_positions),
+            ],
+            reqs=[SimpleNamespace(session=None) for _ in lengths],
+        )
+        ForwardBatch._compute_mrope_positions_extend(batch, runner, schedule_batch)
+        batch.mrope_positions = torch.nn.functional.pad(batch.mrope_positions, (0, 4))
+
+    # Warm allocations before policing metadata. Comparing results happens
+    # afterwards because the comparison itself legitimately reads device data.
+    state = QSAMTPSharedSparseIndices(
+        layer_ids=[0], num_requests=4, token_topk=2, tail_width=1, device="cuda"
+    )
+    backend.set_mtp_shared_sparse_indices(state)
+    topk = torch.arange(24, device="cuda", dtype=torch.int32).reshape(12, 2)
+    with get_parallel().override(attn_cp_size=1, enable_cp_tp_group_sharing=False):
+        backend.init_forward_metadata(batch)
+        torch.cuda.synchronize()
+        previous = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            backend.init_forward_metadata(batch)
+            backend.capture_mtp_sparse_indices(
+                topk, batch, 0, metadata=backend.forward_metadata.indexer_metadata
+            )
+        finally:
+            torch.cuda.set_sync_debug_mode(previous)
+    metadata = backend.forward_metadata
+    assert metadata.token_to_batch_idx.cpu().tolist() == [0, 0, 0, 2, 2, 2, 2, 2]
+    assert metadata.indexer_metadata.rope_max_position == (212 if mrope else 12)
+    assert state.indices[0, [1, 3], :2].cpu().tolist() == [[4, 5], [14, 15]]
+    assert state.captured_len[0, [1, 3]].cpu().tolist() == [7, 13]
 
 
 def test_qsa_speculative_pseudo_extend_is_rejected():

@@ -23,9 +23,11 @@ from sglang.srt.server_args import (
     ServerArgs,
     set_global_server_args_for_scheduler,
 )
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 
 CHUNK = 64
 
@@ -122,6 +124,105 @@ class TestMambaCheckpointDepth(unittest.TestCase):
             _track_seqlen(tree_page=16, prefix_len=4253, extend_len=16384),
             20637,
         )
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "checkpoint overlap requires CUDA")
+class TestMambaPrefillTrackOverlap(CustomTestCase):
+    def test_extend_preserves_slots_without_waiting_for_previous_forward(self):
+        for lazy in (False, True):
+            with self.subTest(lazy=lazy):
+                reqs = []
+                for i, length in enumerate((128, 31)):
+                    params = SamplingParams(max_new_tokens=1)
+                    params.normalize(None)
+                    req = Req(
+                        rid=str(i),
+                        origin_input_text="",
+                        origin_input_ids=array("q", [1] * length),
+                        sampling_params=params,
+                        vocab_size=128,
+                    )
+                    req.refresh_fill_ids()
+                    req.prefix_len = 0
+                    req.extend_end = length
+                    req.kv.mamba_ping_pong_track_buffer = torch.zeros(
+                        2, dtype=torch.int64, device="cuda"
+                    )
+                    req.kv.mamba_next_track_idx = i
+                    reqs.append(req)
+
+                batch = ScheduleBatch(reqs=reqs)
+                batch.device = "cuda"
+                batch.model_config = SimpleNamespace(
+                    hf_text_config=SimpleNamespace(mamba_chunk_size=CHUNK),
+                    is_encoder_decoder=False,
+                    vocab_size=128,
+                )
+                batch.tree_cache = SimpleNamespace(page_size=CHUNK)
+                batch.req_to_token_pool = SimpleNamespace(
+                    get_mamba_ping_pong_other_idx=lambda i: 1 - i
+                )
+                allocation = (
+                    torch.arange(159, device="cuda"),
+                    torch.arange(2, device="cuda"),
+                    torch.arange(2),
+                )
+                forward, prepare = torch.cuda.Stream(), torch.cuda.Stream()
+                forward_done = torch.cuda.Event()
+                with (
+                    get_context().override_server_args(
+                        _mamba_cache_chunk_size=CHUNK,
+                        mamba_radix_cache_strategy=(
+                            "extra_buffer_lazy" if lazy else "extra_buffer"
+                        ),
+                    ),
+                    patch.object(
+                        schedule_batch, "alloc_for_extend", return_value=allocation
+                    ),
+                    patch.object(
+                        schedule_batch.SamplingBatchInfo,
+                        "from_schedule_batch",
+                        return_value=None,
+                    ),
+                    patch.object(
+                        schedule_batch,
+                        "get_parallel",
+                        return_value=SimpleNamespace(dcp_enabled=False),
+                    ),
+                    patch(
+                        "sglang.srt.layers.cp.utils.is_gdn_cp_enabled",
+                        return_value=False,
+                    ),
+                ):
+                    # Warm imports and allocation before testing the overlap.
+                    batch.prepare_for_extend()
+                    for i, req in enumerate(reqs):
+                        req.kv.mamba_next_track_idx = i
+                    torch.cuda.synchronize()
+                    with torch.cuda.stream(forward):
+                        torch.cuda._sleep(500_000_000)
+                        reqs[0].kv.mamba_ping_pong_track_buffer.fill_(17)
+                        reqs[1].kv.mamba_ping_pong_track_buffer.fill_(23)
+                        forward_done.record()
+
+                    previous_debug_mode = torch.cuda.get_sync_debug_mode()
+                    try:
+                        torch.cuda.set_sync_debug_mode("error")
+                        with torch.cuda.stream(prepare):
+                            prepare.wait_event(forward_done)
+                            batch.prepare_for_extend()
+                            self.assertFalse(forward_done.query())
+                            # Result processing may replace source slots next;
+                            # the submitted batch must keep its snapshot.
+                            for req in reqs:
+                                req.kv.mamba_ping_pong_track_buffer.fill_(99)
+                    finally:
+                        torch.cuda.set_sync_debug_mode(previous_debug_mode)
+                prepare.synchronize()
+                self.assertEqual(batch.mamba_track_indices.tolist(), [17, 23])
+                self.assertEqual(batch.mamba_prefill_track_mask_cpu, [True, False])
+                self.assertEqual(reqs[0].kv.mamba_next_track_idx, 0 if lazy else 1)
+                self.assertEqual(reqs[1].kv.mamba_next_track_idx, 1)
 
 
 class TestMambaTrackGrid(unittest.TestCase):

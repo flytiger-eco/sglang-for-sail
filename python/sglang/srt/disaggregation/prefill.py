@@ -1099,14 +1099,6 @@ class SchedulerDisaggregationPrefillMixin:
         draft_input = result.next_draft_input
         draft_hidden_states_cpu = None
         draft_dsa_topk_indices_cpu = None
-        if self.spec_algorithm.is_eagle() and draft_input is not None:
-            draft_hidden_states_cpu = draft_input.hidden_states.to(
-                "cpu", non_blocking=False
-            )
-            if batch.spec_info.dsa_topk_indices is not None:
-                draft_dsa_topk_indices_cpu = batch.spec_info.dsa_topk_indices.to(
-                    "cpu", non_blocking=False
-                )
         # Transfer kv for prefill completed requests and add it into disagg_prefill_inflight_queue
         next_token_ids = result.next_token_ids.tolist()
         self.batch_result_processor.move_logprobs_to_cpu(
@@ -1199,6 +1191,18 @@ class SchedulerDisaggregationPrefillMixin:
                     self.cache_unfinished_disagg_prefill(req)
                 self.disagg_prefill_inflight_queue.append(req)
                 if self.spec_algorithm.is_eagle() and draft_input is not None:
+                    # Overlap scheduling reads these through copy_done. Other
+                    # paths copy only when a final, non-aborted request needs
+                    # its seed; intermediate chunks never consume this state.
+                    if draft_hidden_states_cpu is None:
+                        draft_hidden_states_cpu = draft_input.hidden_states.to("cpu")
+                    if (
+                        draft_dsa_topk_indices_cpu is None
+                        and draft_input.dsa_topk_indices is not None
+                    ):
+                        draft_dsa_topk_indices_cpu = draft_input.dsa_topk_indices.to(
+                            "cpu"
+                        )
                     req.output_topk_p = draft_input.topk_p[i]
                     req.output_topk_index = draft_input.topk_index[i]
                     req.hidden_states_tensor = draft_hidden_states_cpu[i].clone()
@@ -1678,6 +1682,7 @@ class SchedulerDisaggregationPrefillMixin:
         Send a prefilled chunk to the decode server
         """
         page_size = self.token_to_kv_pool_allocator.page_size
+        copy_to_host = req.disagg_kv_sender.copy_transfer_indices_to_host
         start_idx = req.start_send_idx
         transfer_input_len = len(req.origin_input_ids)
         end_idx = (
@@ -1726,11 +1731,11 @@ class SchedulerDisaggregationPrefillMixin:
                 # may already point to an accepted speculative row; unified pools
                 # still need virtual-to-physical translation for that slot.
                 return [
-                    self.req_to_token_pool.translate_mamba_indices(
-                        req.kv.mamba_pool_idx.to(torch.int32)
+                    copy_to_host(
+                        self.req_to_token_pool.translate_mamba_indices(
+                            req.kv.mamba_pool_idx.to(torch.int32)
+                        )
                     )
-                    .cpu()
-                    .numpy()
                 ]
 
             def _swa_payload():
@@ -1745,7 +1750,9 @@ class SchedulerDisaggregationPrefillMixin:
                         window_kv_indices_full
                     )
                 )
-                return kv_to_page_indices(window_kv_indices_swa, page_size)
+                return kv_to_page_indices(
+                    window_kv_indices_swa, page_size, copy_to_host=copy_to_host
+                )
 
             def _full_kv_pages_payload():
                 if kv_page_indices is not None:
@@ -1753,7 +1760,9 @@ class SchedulerDisaggregationPrefillMixin:
                 kv_indices_full = self.req_to_token_pool.req_to_token[
                     req.kv.req_pool_idx, :seq_len
                 ]
-                return kv_to_page_indices(kv_indices_full, page_size)
+                return kv_to_page_indices(
+                    kv_indices_full, page_size, copy_to_host=copy_to_host
+                )
 
             def _dsa_tail_payload():
                 return get_dsa_tail_state_indices(
@@ -1859,7 +1868,9 @@ class SchedulerDisaggregationPrefillMixin:
                         raw_kv_indices
                     )
                 )
-                page_indices = kv_to_page_indices(kv_indices, page_size)
+                page_indices = kv_to_page_indices(
+                    kv_indices, page_size, copy_to_host=copy_to_host
+                )
             segment_is_last = last_chunk and is_final_segment
             if not req.disagg_kv_sender.should_send_kv_chunk(
                 len(page_indices), segment_is_last
