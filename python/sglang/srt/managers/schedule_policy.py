@@ -8,6 +8,7 @@ from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
+    get_memory,
     get_schedule,
 )
 from sglang.srt.utils import get_bool_env_var, is_gfx95_supported, is_hip
@@ -37,10 +38,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import lru_cache
+from itertools import chain
 from typing import TYPE_CHECKING, Dict, List, Optional, Set, Union
 
 import torch
 
+from sglang.srt.disaggregation.fake.conn import FakeKVSender
+from sglang.srt.disaggregation.utils import is_aborted, is_unadmitted_request
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.managers.schedule_batch import (
     Req,
@@ -60,6 +64,7 @@ from sglang.srt.mem_cache.allocator.unified_hybrid_swa import (
 from sglang.srt.mem_cache.allocator.unified_mamba import (
     UnifiedMambaTokenToKVPoolAllocator,
 )
+from sglang.srt.mem_cache.common import touch_waiting_prefix
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     InitLoadBackParams,
@@ -122,6 +127,11 @@ if PREFILL_TILE_BUDGET_MODE not in {"legacy", "compact"}:
         PREFILL_TILE_BUDGET_MODE,
     )
     PREFILL_TILE_BUDGET_MODE = "compact"
+
+# Arbitrary; bounds per-round prefix work on the waiting queue.
+WAITING_QUEUE_PREFIX_MATCH_MAX = 128
+# Bound the walk cost using scheduling passes, which agree across TP ranks.
+WAITING_PREFIX_REFRESH_INTERVAL = 32
 
 
 def _ceil_div(value: int, divisor: int) -> int:
@@ -253,6 +263,8 @@ class SchedulePolicy:
         self.schedule_low_priority_values_first = schedule_low_priority_values_first
         self.priority_sign = 1 if schedule_low_priority_values_first else -1
         self._shortest_prefill_calls = 0
+        self._waiting_prefix_refresh_calls = 0
+        self._next_bootstrap_prefix_refresh = 0
 
         # It is used to find the matching prefix for in-batch prefix caching.
         self.waiting_queue_radix_tree = RadixCache.create_simulated()
@@ -327,6 +339,75 @@ class SchedulePolicy:
                     SchedulePolicy._sort_by_routing_key(waiting_queue, running_batch)
             else:
                 raise ValueError(f"Unknown CacheAgnostic Policy: {policy=}")
+
+        self._touch_waiting_prefixes(policy, waiting_queue)
+
+    def _waiting_prefix_refresh_enabled(self, policy: Policy) -> bool:
+        return (
+            not isinstance(policy, CacheAwarePolicy)
+            and envs.SGLANG_ENABLE_WAITING_PREFIX_REFRESH.get()
+            and get_disagg().disaggregation_mode != "decode"
+            and get_memory().radix_eviction_policy.lower() == "lru"
+            and not self.tree_cache.supports_fast_match_prefix()
+            and self.tree_cache.supports_prefix_sharing()
+        )
+
+    @staticmethod
+    def _can_refresh_prefill_prefix(req: Req) -> bool:
+        return (
+            not req.skip_radix_cache_insert
+            and not isinstance(req.disagg_kv_sender, FakeKVSender)
+            and not is_aborted(req)
+        )
+
+    def refresh_bootstrap_prefixes(
+        self,
+        bootstrap: List[Req],
+        waiting: List[Req],
+        newly_ready: List[Req],
+        forward_ct: int,
+    ) -> None:
+        # An idle scheduler can poll the same handshake thousands of times.
+        # Charge walks to forward progress, even if admission cannot build a batch.
+        if forward_ct < self._next_bootstrap_prefix_refresh:
+            return
+        budget = WAITING_QUEUE_PREFIX_MATCH_MAX - len(waiting) - len(newly_ready)
+        if budget <= 0:
+            return
+        if (
+            self.policy != CacheAgnosticPolicy.FCFS
+            or self.enable_priority_scheduling
+            or not self._waiting_prefix_refresh_enabled(self.policy)
+        ):
+            return
+        touched = False
+        for req in reversed(bootstrap[:budget]):
+            if self._can_refresh_prefill_prefix(req) and is_unadmitted_request(req):
+                touch_waiting_prefix(req, self.tree_cache)
+                touched = True
+        if not touched:
+            self._next_bootstrap_prefix_refresh = forward_ct + 1
+            return
+        self._next_bootstrap_prefix_refresh = (
+            forward_ct + WAITING_PREFIX_REFRESH_INTERVAL
+        )
+        # Peers already admitted beat bootstrap candidates; touch the FCFS head last.
+        for req in chain(reversed(newly_ready), reversed(waiting)):
+            if self._can_refresh_prefill_prefix(req):
+                touch_waiting_prefix(req, self.tree_cache)
+                self._waiting_prefix_refresh_calls = 1
+
+    def _touch_waiting_prefixes(self, policy: Policy, waiting_queue: List[Req]) -> None:
+        if not waiting_queue or not self._waiting_prefix_refresh_enabled(policy):
+            return
+        refresh = (
+            self._waiting_prefix_refresh_calls % WAITING_PREFIX_REFRESH_INTERVAL == 0
+        )
+        self._waiting_prefix_refresh_calls += 1
+        if not refresh:
+            return
+        for r in reversed(waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]):
+            touch_waiting_prefix(r, self.tree_cache)
 
     def _determine_active_policy(self, waiting_queue: List[Req]) -> Policy:
         if (
