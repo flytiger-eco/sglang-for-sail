@@ -48,7 +48,7 @@ ARG PPU_PACKAGES="\
     mooncake==0.3.12.post1+v0.1.0.ppu2.2.0 \
     msa_for_sail==0.1.1+v0.1.1.ppu2.2.1 \
     https://pkg.flytiger-eco.com/artifactory/pypi_tmp/cuda/deep_select/1.0.0/1.0.0+27524c1.ppu2.2.1/deep_select-1.0.0+27524c1.ppu2.2.1-cp312-cp312-linux_x86_64.whl \
-    https://pkg.flytiger-eco.com/artifactory/github_generic/nightly/flytiger-eco/pla/master+4f83c18.ppu2.2.0/pla-1.1.0+4f83c18.cuda13.0.0.ubuntu2404.sdk2.2.0-cp312-cp312-linux_x86_64.whl \
+    https://pkg.flytiger-eco.com/artifactory/github_generic/nightly/flytiger-eco/pla/master+c37249f.ppu2.2.1/pla-1.1.0+c37249f.cuda13.0.0.ubuntu2404.sdk2.2.1-cp312-cp312-linux_x86_64.whl \
     nvidia-dali-cuda130==1.53.0+v0.1.0.ppu2.2.0 \
     sailify==1.0.0+ppu2.2.1 \
     sglang_router==0.3.2+v0.1.0.ppu2.2.0 \
