@@ -331,6 +331,8 @@ RUN --mount=type=cache,target=/root/.cache/pip \
         -c /sgl-workspace/ppu_constraints.txt \
         -r /sgl-workspace/ppu_requirements.txt \
         --index-url "${PPU_PIP_INDEX}" \
+        --extra-index-url https://pypi.org/simple \
+        --index-strategy unsafe-best-match \
         --find-links /tmp/wheels/ppu \
         "${1}[${BUILD_TYPE}]" ray \
         "deepseek-recipe==${DEEPSEEK_RECIPE_VERSION}" "transformers==${TRANSFORMERS_VERSION}" \
