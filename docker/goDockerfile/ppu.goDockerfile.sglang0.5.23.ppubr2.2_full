@@ -3,10 +3,10 @@
 # eco-replace: PPU_BASE_SDK to use gotag.ppubr2.2
 # eco-replace: torch==2.13.0+v0.2.0.ppu2.2.1
 # eco-replace: tilelang==0.1.12+v0.2.0.ppu2.2.1
-# eco-replace: flash_mla==2.1.0+v1.1.1.ppu2.2.1, gotag commit==4687274d4b8a142131eab413af7eb35e16e01688
+# eco-replace: flash_mla==2.1.0+v1.1.1.ppu2.2.1
 # eco-replace: pla==1.1.0+v0.1.0.ppu2.2.0
 # eco-replace: deep_ep==2.2.2+v0.1.0.ppu2.2.1
-# eco-replace: sailify==v1.0.1.ppu2.2.1, gotag commit==3a1ce600ecc289f68bd6ebfbdc217c6128f5afac
+# eco-replace: sailify==v1.0.1.ppu2.2.1
 # eco-replace: fast-hadamard-transform==1.0.4.post1+v0.1.0.ppu2.2.1
 # eco-replace: torch_memory_saver==0.0.9+v0.1.0.ppu2.2.1
 # eco-replace: torchao==0.17.0+v0.1.0.ppu2.2.1
