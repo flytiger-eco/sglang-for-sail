@@ -355,11 +355,6 @@ RUN mkdir -p /sgl-workspace/sglang /root/.cache/huggingface /root/.cache/sglang 
 
 RUN python3 -c "from torchcodec.decoders import AudioDecoder, VideoDecoder; from importlib.metadata import version; print('TorchCodec audio/video decoders loaded successfully:', version('torchcodec'))"
 
-RUN --mount=type=cache,target=/root/.cache/pip \
-    PIP_EXTRA_INDEX_URL='' python3 -m pip install -c /sgl-workspace/constraints.txt \
-    blake3==1.0.11 \
-    && python3 -c "import blake3; from importlib.metadata import version; print('blake3:', version('blake3'))"
-
 ENV SGLANG_RUST_BUILD_MODE=never \
     FLYTIGER_SGLANG_WHL_URL="${FLYTIGER_SGLANG_WHL_URL}" \
     FLYTIGER_SGLANG_KERNEL_WHL_URL="${FLYTIGER_SGLANG_KERNEL_WHL_URL}"
