@@ -198,6 +198,84 @@ class TestChatCompletionRequest(unittest.TestCase):
         )
         self.assertEqual(request2.tool_choice, "auto")
 
+    def test_top_level_enable_thinking_is_forwarded_from_json(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                request = ChatCompletionRequest.model_validate_json(
+                    json.dumps(
+                        {
+                            "messages": [{"role": "user", "content": "Hello"}],
+                            "enable_thinking": enabled,
+                        }
+                    )
+                )
+                self.assertIs(request.enable_thinking, enabled)
+                self.assertEqual(
+                    request.chat_template_kwargs, {"enable_thinking": enabled}
+                )
+
+    def test_top_level_enable_thinking_matches_nested_toggle_with_effort(self):
+        for enabled in (False, True):
+            for effort in ("none", "low", "medium", "high"):
+                with self.subTest(enabled=enabled, effort=effort):
+                    fields = {
+                        "messages": [{"role": "user", "content": "Hello"}],
+                        "reasoning_effort": effort,
+                    }
+                    top_level = ChatCompletionRequest(**fields, enable_thinking=enabled)
+                    nested = ChatCompletionRequest(
+                        **fields, chat_template_kwargs={"enable_thinking": enabled}
+                    )
+                    self.assertEqual(
+                        top_level.chat_template_kwargs, nested.chat_template_kwargs
+                    )
+                    self.assertIs(
+                        top_level.chat_template_kwargs["enable_thinking"], enabled
+                    )
+
+    def test_nested_enable_thinking_takes_precedence_without_mutating_input(self):
+        for top_level in (False, True):
+            for nested in (False, True):
+                with self.subTest(top_level=top_level, nested=nested):
+                    kwargs = {"enable_thinking": nested, "preserve_thinking": False}
+                    request = ChatCompletionRequest(
+                        messages=[{"role": "user", "content": "Hello"}],
+                        enable_thinking=top_level,
+                        reasoning_effort="medium",
+                        chat_template_kwargs=kwargs,
+                    )
+                    self.assertIs(
+                        request.chat_template_kwargs["enable_thinking"], nested
+                    )
+                    self.assertIs(
+                        request.chat_template_kwargs["preserve_thinking"], False
+                    )
+                    self.assertEqual(
+                        kwargs, {"enable_thinking": nested, "preserve_thinking": False}
+                    )
+
+    def test_top_level_enable_thinking_requires_json_boolean(self):
+        for invalid in ("false", "true", 0, 1, [], {}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
+                ChatCompletionRequest(
+                    messages=[{"role": "user", "content": "Hello"}],
+                    enable_thinking=invalid,
+                )
+
+    def test_null_enable_thinking_does_not_override_existing_defaults(self):
+        for fields in ({}, {"enable_thinking": None}):
+            with self.subTest(fields=fields):
+                request = ChatCompletionRequest(
+                    messages=[{"role": "user", "content": "Hello"}], **fields
+                )
+                self.assertIsNone(request.chat_template_kwargs)
+                request = ChatCompletionRequest(
+                    messages=[{"role": "user", "content": "Hello"}],
+                    reasoning_effort="medium",
+                    **fields,
+                )
+                self.assertIs(request.chat_template_kwargs["enable_thinking"], True)
+
     def test_chat_completion_reasoning_effort(self):
         """Test chat completion with reasoning effort"""
         messages = [{"role": "user", "content": "Hello"}]

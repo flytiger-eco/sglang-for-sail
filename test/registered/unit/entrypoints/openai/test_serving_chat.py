@@ -1093,6 +1093,48 @@ class ServingChatTestCase(CustomTestCase):
         kwargs = self.tm.tokenizer.apply_chat_template.call_args.kwargs
         self.assertIs(kwargs["enable_thinking"], True)
 
+    def test_top_level_enable_thinking_overrides_server_defaults(self):
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        self.template_manager.reasoning_config = ReasoningToggleConfig(
+            toggle_param="enable_thinking", default_enabled=True
+        )
+        self.chat.reasoning_parser = "qwen3"
+        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+
+        cases = [
+            (True, False, None, None, False),
+            (True, False, "medium", None, False),
+            (False, True, None, None, True),
+            (False, True, "medium", None, True),
+            (True, False, "medium", True, True),
+            (False, True, "medium", False, False),
+            (True, None, None, None, True),
+        ]
+        for default, top_level, effort, nested, expected in cases:
+            with self.subTest(
+                default=default, top_level=top_level, effort=effort, nested=nested
+            ):
+                self.chat.default_chat_template_kwargs = {
+                    "enable_thinking": default,
+                    "reasoning_effort": "medium",
+                }
+                req = ChatCompletionRequest(
+                    messages=[{"role": "user", "content": "What is 2+2?"}],
+                    enable_thinking=top_level,
+                    reasoning_effort=effort,
+                    chat_template_kwargs=(
+                        {"enable_thinking": nested} if nested is not None else None
+                    ),
+                )
+
+                self.chat._process_messages(req, is_multimodal=False)
+
+                kwargs = self.tm.tokenizer.apply_chat_template.call_args.kwargs
+                self.assertIs(kwargs["enable_thinking"], expected)
+                self.assertEqual(kwargs["reasoning_effort"], "medium")
+                self.assertIs(self.chat._get_reasoning_from_request(req), expected)
+
     def test_default_chat_template_kwargs_mirrors_reasoning_effort(self):
         self.template_manager.chat_template_name = None
         self.template_manager.jinja_template_content_format = "string"

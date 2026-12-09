@@ -939,6 +939,12 @@ class ChatCompletionRequest(BaseModel):
     separate_reasoning: bool = True
     stream_reasoning: bool = True
     chat_template_kwargs: Optional[Dict] = None
+    enable_thinking: Optional[StrictBool] = Field(
+        default=None,
+        description="Alias for chat_template_kwargs.enable_thinking. An explicit "
+        "chat_template_kwargs.enable_thinking takes precedence over this field; "
+        "both override the toggle inferred from reasoning_effort and server defaults.",
+    )
 
     # SGLang multimodal controls (extensions)
     max_dynamic_patch: Optional[int] = None
@@ -1058,15 +1064,21 @@ class ChatCompletionRequest(BaseModel):
         if effort is not None:
             thinking = effort != "none"
 
-        if thinking is not None:
+        enable_thinking = values.get("enable_thinking")
+        if thinking is not None or enable_thinking is not None:
             ctk = values.get("chat_template_kwargs")
             if not isinstance(ctk, dict):
                 ctk = {}
-            # different models check different keys:
-            # - "thinking" for deepseek-v3, kimi_k2
-            # - "enable_thinking" for qwen3, glm45, nemotron_3, interns1
-            ctk.setdefault("thinking", thinking)
-            ctk.setdefault("enable_thinking", thinking)
+            else:
+                ctk = dict(ctk)
+            if enable_thinking is not None:
+                ctk.setdefault("enable_thinking", enable_thinking)
+            if thinking is not None:
+                # different models check different keys:
+                # - "thinking" for deepseek-v3, kimi_k2
+                # - "enable_thinking" for qwen3, glm45, nemotron_3, interns1
+                ctk.setdefault("thinking", thinking)
+                ctk.setdefault("enable_thinking", thinking)
             values["chat_template_kwargs"] = ctk
 
         return values
