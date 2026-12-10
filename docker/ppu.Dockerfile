@@ -51,7 +51,7 @@ ARG PPU_PACKAGES="\
     https://pkg.flytiger-eco.com/artifactory/github_generic/nightly/flytiger-eco/pla/master+da04f5e.ppu2.2.1/pla-1.2.0+da04f5e.cuda13.0.0.ubuntu2404.sdk2.2.1-cp312-cp312-linux_x86_64.whl \
     nvidia-dali-cuda130==1.53.0+v0.1.0.ppu2.2.0 \
     sailify==1.0.0+ppu2.2.1 \
-    sglang_router==0.3.2+v0.1.0.ppu2.2.0 \
+    sgl-router==0.1.0 \
     tilelang==0.1.12+v0.1.0.ppu2.2.0 \
     torch_memory_saver==0.0.9+v0.1.0.ppu2.2.0 \
     torchao==0.17.0+v0.1.0.ppu2.2.0 \
@@ -351,7 +351,7 @@ ARG FLYTIGER_SGLANG_KERNEL_WHL_URL
 
 WORKDIR /sgl-workspace
 RUN mkdir -p /sgl-workspace/sglang /root/.cache/huggingface /root/.cache/sglang \
-    && python3 -c "import sglang, sglang_router, torch, deepseek_recipe; from importlib.metadata import version; assert version('transformers') == '${TRANSFORMERS_VERSION}'; assert version('deepseek-recipe') == '${DEEPSEEK_RECIPE_VERSION}'; print('sglang:', sglang.__version__, 'sglang-kernel:', version('sglang-kernel'), 'sglang-router:', version('sglang-router'), 'torch:', torch.__version__, 'transformers:', version('transformers'), 'deepseek-recipe:', version('deepseek-recipe'))"
+    && python3 -c "import sglang, torch, deepseek_recipe; from importlib.metadata import version; assert version('transformers') == '${TRANSFORMERS_VERSION}'; assert version('deepseek-recipe') == '${DEEPSEEK_RECIPE_VERSION}'; print('sglang:', sglang.__version__, 'sglang-kernel:', version('sglang-kernel'), 'sgl-router:', version('sgl-router'), 'torch:', torch.__version__, 'transformers:', version('transformers'), 'deepseek-recipe:', version('deepseek-recipe'))"
 
 RUN python3 -c "from torchcodec.decoders import AudioDecoder, VideoDecoder; from importlib.metadata import version; print('TorchCodec audio/video decoders loaded successfully:', version('torchcodec'))"
 
