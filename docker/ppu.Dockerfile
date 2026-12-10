@@ -46,7 +46,7 @@ ARG PPU_PACKAGES="\
     flash_attn_3==3.0.0+v1.0.0.ppu2.2.1 \
     flashinfer_python==0.6.18+v0.2.0.ppu2.2.0 \
     mooncake==0.3.12.post1+v0.1.0.ppu2.2.0 \
-    https://pkg.flytiger-eco.com/artifactory/github_generic/nightly/flytiger-eco/MSA-for-sail/main%2B34caf0f.ppu2.2.1/msa_for_sail-0.1.1.dev3+34caf0f.cuda13.0.0.ubuntu2404.sdk2.2.1-py3-none-any.whl \
+    https://download.t-head.cn/artifactory/github_generic/nightly/t-head/MSA-for-sail/main%2B34caf0f.ppu2.2.1/msa_for_sail-0.1.1.dev3%2B34caf0f.hggcrt3.ubuntu2404.sdk2.2.1-py3-none-any.whl \
     https://pkg.flytiger-eco.com/artifactory/pypi_tmp/cuda/deep_select/1.0.0/1.0.0+27524c1.ppu2.2.1/deep_select-1.0.0+27524c1.ppu2.2.1-cp312-cp312-linux_x86_64.whl \
     https://pkg.flytiger-eco.com/artifactory/github_generic/nightly/flytiger-eco/pla/master+da04f5e.ppu2.2.1/pla-1.2.0+da04f5e.cuda13.0.0.ubuntu2404.sdk2.2.1-cp312-cp312-linux_x86_64.whl \
     nvidia-dali-cuda130==1.53.0+v0.1.0.ppu2.2.0 \
