@@ -39,7 +39,7 @@ ARG PPU_PACKAGES="\
     cuda-bindings==13.0.0+v0.1.0.ppu2.2.0 \
     cuda-python==13.0.0+v0.1.0.ppu2.2.0 \
     deep_ep==2.2.2+v0.1.0.ppu2.2.1 \
-    https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-09-2038/deep_gemm-1.1.0.dev359+v1.1.0.ppu2.2.1.g74d07c6f-cp312-cp312-linux_x86_64.whl \
+    https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-11-1602/deep_gemm-1.1.0.dev361+v1.1.0.ppu2.2.1.g22597b62-cp312-cp312-linux_x86_64.whl \
     fast-hadamard-transform==1.0.4.post1+v0.1.0.ppu2.2.0 \
     flash_mla==2.1.0+v1.1.0.ppu2.2.1 \
     flash_attn==2.8.2+v1.0.0.ppu2.2.1 \
@@ -48,7 +48,7 @@ ARG PPU_PACKAGES="\
     mooncake==0.3.12.post1+v0.1.0.ppu2.2.0 \
     https://download.t-head.cn/artifactory/github_generic/nightly/t-head/MSA-for-sail/main%2B34caf0f.ppu2.2.1/msa_for_sail-0.1.1.dev3%2B34caf0f.hggcrt3.ubuntu2404.sdk2.2.1-py3-none-any.whl \
     https://pkg.flytiger-eco.com/artifactory/pypi_tmp/cuda/deep_select/1.0.0/1.0.0+27524c1.ppu2.2.1/deep_select-1.0.0+27524c1.ppu2.2.1-cp312-cp312-linux_x86_64.whl \
-    https://pkg.flytiger-eco.com/artifactory/github_generic/nightly/flytiger-eco/pla/master+da04f5e.ppu2.2.1/pla-1.2.0+da04f5e.cuda13.0.0.ubuntu2404.sdk2.2.1-cp312-cp312-linux_x86_64.whl \
+    https://download.t-head.cn/artifactory/pypi_tmp/2026-12-11-1940/pla-1.2.0-cp312-cp312-linux_x86_64.whl \
     nvidia-dali-cuda130==1.53.0+v0.1.0.ppu2.2.0 \
     sailify==1.0.0+ppu2.2.1 \
     sglang_router==0.3.2+v0.1.0.ppu2.2.0 \
