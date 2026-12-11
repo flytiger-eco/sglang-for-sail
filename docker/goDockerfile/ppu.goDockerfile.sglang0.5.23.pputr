@@ -1,3 +1,28 @@
 # eco-source-ref: release/v0.5.23
 # eco-dockerfile-ref: release/v0.5.23/docker/ppu.Dockerfile
 # eco-replace: PPU_BASE_SDK to use gotag.pputr
+# eco-replace: acext==1.1.0+v0.2.0.gotag.pputr, gotag
+# eco-replace: cpm-kernels==1.0.11+v0.1.0.gotag.pputr, gotag
+# eco-replace: cuda-bindings==13.0.0+v0.2.0.gotag.pputr, gotag
+# eco-replace: cuda-python==13.0.0+v0.2.0.gotag.pputr, gotag
+# eco-replace: deep_ep==2.2.1+v0.1.0.gotag.pputr, gotag
+# eco-replace: deep_gemm==1.1.0+v1.1.0.gotag.pputr, gotag
+# eco-replace: fast-hadamard-transform==1.0.4.post1+v0.1.0.gotag.pputr, gotag
+# eco-replace: flash_mla==2.1.0+v1.1.0.gotag.pputr, gotag
+# eco-replace: flash_attn==2.8.2+v1.0.0.gotag.pputr, gotag
+# eco-replace: flash_attn_3==3.0.0+v1.0.0.gotag.pputr, gotag
+# eco-replace: flashinfer_python==0.6.18+v0.2.0.gotag.pputr, gotag
+# eco-replace: mooncake==0.3.12.post1+v0.1.0.gotag.pputr, gotag
+# eco-replace: msa_for_sail==0.1.1+v0.1.0.gotag.pputr, gotag
+# eco-replace: pla==1.1.0+v0.1.0.gotag.pputr, gotag
+# eco-replace: nvidia-dali-cuda130==1.53.0+v0.1.0.gotag.pputr, gotag
+# eco-replace: sailify==1.0.0+gotag.pputr, gotag
+# eco-replace: sglang==0.5.23+v0.1.0.gotag.pputr, gotag
+# eco-replace: sglang_kernel==0.4.10+v0.1.0.gotag.pputr, gotag
+# eco-replace: sglang_router==0.3.2+v0.1.0.gotag.pputr, gotag
+# eco-replace: tilelang==0.1.12+v0.1.0.gotag.pputr, gotag
+# eco-replace: torch_memory_saver==0.0.9+v0.1.0.gotag.pputr, gotag
+# eco-replace: torchao==0.17.0+v0.1.0.gotag.pputr, gotag
+# eco-replace: torchcodec==0.15.0+v0.1.0.gotag.pputr, gotag
+# eco-replace: triton==3.7.1+v0.1.0.gotag.pputr, gotag
+# eco-replace: torchaudio==2.11.0+v0.1.0.gotag.pputr, gotag
