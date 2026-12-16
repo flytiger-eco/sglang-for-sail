@@ -1,0 +1,94 @@
+name: Release Docker Images Nightly (PPU v1.0.1)
+
+on:
+  schedule:
+    # Midnight in Beijing.
+    - cron: '0 16 * * *'
+  workflow_dispatch:
+    inputs:
+      push:
+        description: Publish the image to GHCR
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ppu-nightly-v1.0.1
+  cancel-in-progress: false
+
+env:
+  BUILD_REF: release/v1.0.1
+  SGLANG_REF: sail/v1.0.1
+
+jobs:
+  build:
+    runs-on: x86-ubuntu2404-8-32
+    timeout-minutes: 90
+    steps:
+      - name: Check out the v1.0.1 Dockerfile
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BUILD_REF }}
+          persist-credentials: false
+
+      - name: Pin framework commit and compute image tags
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          dockerfile=docker/ppu.Dockerfile
+          repository=$(sed -n 's/^ARG SGLANG_REPOSITORY=//p' "$dockerfile")
+          commit=$(git ls-remote --exit-code "$repository" "refs/heads/$SGLANG_REF" | cut -f1)
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+
+          base_image=$(sed -n 's/^ARG PPU_BASE_IMAGE=//p' "$dockerfile")
+          if [[ ! "$base_image" =~ :sdk([0-9]+\.[0-9]+\.[0-9]+)-[^[:space:]]*-cuda([0-9]+\.[0-9]+(\.[0-9]+)?)- ]]; then
+            echo "::error::Cannot read SDK and CUDA versions from $base_image"
+            exit 1
+          fi
+          sdk=${BASH_REMATCH[1]}
+          cuda=${BASH_REMATCH[2]}
+          if [[ "$cuda" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            cuda="${cuda}.0"
+          fi
+
+          owner=$(tr '[:upper:]' '[:lower:]' <<< "$GITHUB_REPOSITORY_OWNER")
+          image="ghcr.io/$owner/sglang-ppu-nightly"
+          branch_tag=$(tr '/' '-' <<< "$BUILD_REF")
+          tag="${branch_tag}-$(date -u +%Y%m%d)-cuda${cuda}-sdk${sdk}-${commit:0:7}"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "image_tag=$image:$tag" >> "$GITHUB_OUTPUT"
+          echo "rolling_tag=$image:nightly-v1.0.1" >> "$GITHUB_OUTPUT"
+          printf 'Framework: `%s` at `%s`\n\nImage: `%s:%s`\n' "$SGLANG_REF" "$commit" "$image" "$tag" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name == 'schedule' || inputs.push
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build the v1.0.1 nightly image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/ppu.Dockerfile
+          platforms: linux/amd64
+          push: ${{ github.event_name == 'schedule' || inputs.push }}
+          provenance: false
+          tags: |
+            ${{ steps.meta.outputs.image_tag }}
+            ${{ steps.meta.outputs.rolling_tag }}
+          build-args: |
+            SGLANG_INSTALL_MODE=source
+            SGLANG_REF=${{ env.SGLANG_REF }}
+            SGLANG_SOURCE_COMMIT=${{ steps.meta.outputs.commit }}
+            SGLANG_BUILD_COMMIT=${{ steps.meta.outputs.commit }}
+            SGLANG_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            SGLANG_IMAGE_TAG=${{ steps.meta.outputs.image_tag }}
