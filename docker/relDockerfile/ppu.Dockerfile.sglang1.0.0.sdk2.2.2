@@ -139,9 +139,12 @@ RUN mkdir -p /opt/nvshmem \
         && ln -s "${nvshmem_envsetup}" /opt/nvshmem/envsetup.sh; \
     fi \
     && source /opt/nvshmem/envsetup.sh \
-    && printf '. /opt/nvshmem/envsetup.sh\n' > /etc/profile.d/nvshmem.sh \
-    && chmod 644 /etc/profile.d/nvshmem.sh
-ENV BASH_ENV=/opt/nvshmem/envsetup.sh
+    && printf 'if [ -r /opt/nvshmem/envsetup.sh ]; then . /opt/nvshmem/envsetup.sh >/dev/null 2>&1; fi\n' > /opt/nvshmem/envsetup.bash \
+    && printf '. /opt/nvshmem/envsetup.bash\n' > /etc/profile.d/nvshmem.sh \
+    && chmod 644 /opt/nvshmem/envsetup.bash /etc/profile.d/nvshmem.sh
+# Source through a silent wrapper: envsetup.sh echoes status text that would pollute
+# stdout of every non-interactive bash (bash -c) and break scripts capturing output.
+ENV BASH_ENV=/opt/nvshmem/envsetup.bash
 
 RUN if [ -n "${PIP_DEFAULT_INDEX}" ]; then \
         python3 -m pip config set global.index-url "${PIP_DEFAULT_INDEX}"; \
