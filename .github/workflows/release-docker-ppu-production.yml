@@ -14,12 +14,12 @@ on:
         description: 'SGLang wheel batch date (YYYY-MM-DD-HHMM), full wheel URL, or package version'
         required: true
         type: string
-        default: '2026-12-13-2247'
+        default: '2026-12-16-1717'
       SGL_KERNEL_VER_OR_URL:
         description: 'SGLang kernel wheel batch date (YYYY-MM-DD-HHMM), full wheel URL, or package version'
         required: true
         type: string
-        default: '2026-12-13-2247'
+        default: '2026-12-16-1717'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
