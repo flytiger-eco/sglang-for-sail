@@ -118,17 +118,27 @@ jobs:
             "${{ steps.meta.outputs.image }}" "${{ steps.meta.outputs.rolling }}" \
             | tee -a "$GITHUB_STEP_SUMMARY"
 
-  build-release-v1-0-0:
+  build-release-v1:
+    name: Build release/${{ matrix.version }}
     runs-on: x86-ubuntu2404-8-32
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: v1.0.0
+            source_ref: release/v1.0.0
+          - version: v1.0.1
+            source_ref: sail/v1.0.1
     env:
+      BUILD_REF: release/${{ matrix.version }}
       SGLANG_REPOSITORY: https://github.com/t-head/sglang-for-sail.git
-      SGLANG_REF: release/v1.0.0
+      SGLANG_REF: ${{ matrix.source_ref }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.SGLANG_REF }}
+          ref: ${{ env.BUILD_REF }}
 
       - name: Pin SGLang source commit
         id: source
@@ -170,10 +180,10 @@ jobs:
           echo "base_image=${base_image}" >> "$GITHUB_OUTPUT"
           # Docker tags forbid "/" and some git-allowed chars, so sanitize the
           # branch name (e.g. feat/foo -> feat-foo) before embedding it.
-          branch=$(echo "$SGLANG_REF" | sed 's|/|-|g; s/[^A-Za-z0-9._-]/-/g')
+          branch=$(echo "$BUILD_REF" | sed 's|/|-|g; s/[^A-Za-z0-9._-]/-/g')
           echo "image=ghcr.io/${owner_lc}/sglang-ppu-nightly" >> "$GITHUB_OUTPUT"
           echo "tag=${branch}-${date_tag}-cuda${cuda_version}-sdk${sdk_version}-${short_sha}" >> "$GITHUB_OUTPUT"
-          echo "rolling=nightly-v1.0.0" >> "$GITHUB_OUTPUT"
+          echo "rolling=nightly-${BUILD_REF#release/}" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GitHub Packages
         uses: docker/login-action@v3
