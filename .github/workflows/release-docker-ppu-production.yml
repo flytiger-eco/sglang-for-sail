@@ -14,12 +14,10 @@ on:
         description: 'SGLang wheel batch date (YYYY-MM-DD-HHMM), full wheel URL, or package version'
         required: true
         type: string
-        default: '2026-12-13-2247'
       SGL_KERNEL_VER_OR_URL:
         description: 'SGLang kernel wheel batch date (YYYY-MM-DD-HHMM), full wheel URL, or package version'
         required: true
         type: string
-        default: '2026-12-13-2247'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -82,7 +80,7 @@ jobs:
           echo "base_image=${base_image}" >> "$GITHUB_OUTPUT"
           echo "image=ghcr.io/${owner_lc}/sglang-ppu" >> "$GITHUB_OUTPUT"
           echo "tag=${branch}-${date_tag}-cuda${cuda_version}-sdk${sdk_version}-${short_sha}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
-          echo "rolling=packages-v1.0.0" >> "$GITHUB_OUTPUT"
+          echo "rolling=packages-v1.0.1" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GitHub Packages
         if: ${{ inputs.push }}

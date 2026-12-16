@@ -1,8 +1,7 @@
 # syntax=docker/dockerfile:1
-# Install SGLang/kernel from PPU_PACKAGES by default; source mode builds both wheels in the image.
-# docker build -f docker/ppu.Dockerfile --target runtime -t sglang-ppu:release-v1.0.0 .
-# docker build -f docker/ppu.Dockerfile --build-arg SGLANG_INSTALL_MODE=source -t sglang-ppu-nightly:release-v1.0.0 .
-# docker build -f docker/ppu.Dockerfile --target framework -t sglang-ppu-dev:release-v1.0.0 .
+# Build SGLang and its kernel from the release's framework source by default.
+# docker build -f docker/ppu.Dockerfile --target runtime -t sglang-ppu:release-v1.0.1 .
+# docker build -f docker/ppu.Dockerfile --target framework -t sglang-ppu-dev:release-v1.0.1 .
 #
 # Based on docker/ppu.Dockerfile from v0.5.21, retaining wheel preparation and
 # framework/runtime targets.
@@ -13,18 +12,17 @@ ARG PPU_BASE_IMAGE=pkg.flytiger-eco.com/docker_release/pytorch:sdk2.2.1-2.13.0-u
 # Avoid CUDA diffusion dependencies from all and torch-for-sail/triton-for-sail
 # wrapper distributions from all_sail.
 ARG BUILD_TYPE=runtime_common,tracing
-# packages installs from PPU_PACKAGES; source builds SGLang/kernel from the selected repository and branch.
-ARG SGLANG_INSTALL_MODE=packages
+ARG SGLANG_INSTALL_MODE=source
 ARG SGLANG_REPOSITORY=https://github.com/t-head/sglang-for-sail.git
-ARG SGLANG_REF=release/v1.0.0
+ARG SGLANG_REF=sail/v1.0.1
 # CI can pin a source commit to keep source, cache and image metadata consistent.
 ARG SGLANG_SOURCE_COMMIT=
-# In packages mode, accept a batch date, a full wheel URL, or a package version.
-ARG SGLANG_VER_OR_URL=2026-12-13-2247
-ARG SGL_KERNEL_VER_OR_URL=2026-12-13-2247
-# Match the community v1.0.0 Python dependency pins.
+# Packages mode requires a batch date, wheel URL, or package version for each wheel.
+ARG SGLANG_VER_OR_URL
+ARG SGL_KERNEL_VER_OR_URL
+# Match the framework's pyproject_other.toml.
 ARG TRANSFORMERS_VERSION=5.19.0
-ARG DEEPSEEK_RECIPE_VERSION=0.2.0
+ARG DEEPSEEK_RECIPE_VERSION=0.2.3
 ARG PIP_DEFAULT_INDEX
 ARG PPU_PIP_INDEX=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple
 ARG UBUNTU_MIRROR
@@ -323,7 +321,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     PIP_EXTRA_INDEX_URL='' python3 -m pip install uv \
     && echo "pyarrow<26" >> /sgl-workspace/ppu_constraints.txt \
     && echo "transformers==${TRANSFORMERS_VERSION}" >> /sgl-workspace/ppu_constraints.txt \
-    && echo "deepseek-recipe==${DEEPSEEK_RECIPE_VERSION}" >> /sgl-workspace/ppu_constraints.txt \
+    && echo "sgl-deepseek-recipe==${DEEPSEEK_RECIPE_VERSION}" >> /sgl-workspace/ppu_constraints.txt \
     && set -- /tmp/wheels/ppu/sglang-*.whl \
     && test "$#" -eq 1 && test -f "$1" \
     && UV_INDEX='' UV_EXTRA_INDEX_URL='' uv pip install --system \
@@ -336,7 +334,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
         --index-strategy unsafe-best-match \
         --find-links /tmp/wheels/ppu \
         "${1}[${BUILD_TYPE}]" ray \
-        "deepseek-recipe==${DEEPSEEK_RECIPE_VERSION}" "transformers==${TRANSFORMERS_VERSION}" \
+        "sgl-deepseek-recipe==${DEEPSEEK_RECIPE_VERSION}" "transformers==${TRANSFORMERS_VERSION}" \
     && rm -rf /tmp/wheels \
     && python3 -m pip list --format=freeze > /sgl-workspace/constraints.txt
 
@@ -352,7 +350,7 @@ ARG FLYTIGER_SGLANG_KERNEL_WHL_URL
 
 WORKDIR /sgl-workspace
 RUN mkdir -p /sgl-workspace/sglang /root/.cache/huggingface /root/.cache/sglang \
-    && python3 -c "import sglang, sglang_router, torch, deepseek_recipe; from importlib.metadata import version; assert version('transformers') == '${TRANSFORMERS_VERSION}'; assert version('deepseek-recipe') == '${DEEPSEEK_RECIPE_VERSION}'; print('sglang:', sglang.__version__, 'sglang-kernel:', version('sglang-kernel'), 'sglang-router:', version('sglang-router'), 'sgl-router:', version('sgl-router'), 'torch:', torch.__version__, 'transformers:', version('transformers'), 'deepseek-recipe:', version('deepseek-recipe'))"
+    && python3 -c "import sglang, sglang_router, torch, deepseek_recipe; from importlib.metadata import version; assert version('transformers') == '${TRANSFORMERS_VERSION}'; assert version('sgl-deepseek-recipe') == '${DEEPSEEK_RECIPE_VERSION}'; print('sglang:', sglang.__version__, 'sglang-kernel:', version('sglang-kernel'), 'sglang-router:', version('sglang-router'), 'sgl-router:', version('sgl-router'), 'torch:', torch.__version__, 'transformers:', version('transformers'), 'sgl-deepseek-recipe:', version('sgl-deepseek-recipe'))"
 
 RUN python3 -c "from torchcodec.decoders import AudioDecoder, VideoDecoder; from importlib.metadata import version; print('TorchCodec audio/video decoders loaded successfully:', version('torchcodec'))"
 
@@ -401,10 +399,10 @@ WORKDIR /sgl-workspace/sglang
 # Keep build provenance at the end so metadata changes do not invalidate layers.
 ARG SGLANG_BUILD_COMMIT=unknown
 ARG SGLANG_BUILD_URL=
-ARG SGLANG_IMAGE_TAG=local/sglang-ppu:release-v1.0.0
+ARG SGLANG_IMAGE_TAG=local/sglang-ppu:release-v1.0.1
 ENV SGLANG_BUILD_COMMIT=${SGLANG_BUILD_COMMIT:-unknown} \
     SGLANG_BUILD_URL=${SGLANG_BUILD_URL:-} \
-    SGLANG_IMAGE_TAG=${SGLANG_IMAGE_TAG:-local/sglang-ppu:release-v1.0.0}
+    SGLANG_IMAGE_TAG=${SGLANG_IMAGE_TAG:-local/sglang-ppu:release-v1.0.1}
 LABEL org.opencontainers.image.source="https://github.com/t-head/sglang-for-sail" \
       org.opencontainers.image.revision="${SGLANG_BUILD_COMMIT}" \
       org.opencontainers.image.version="${SGLANG_IMAGE_TAG}" \

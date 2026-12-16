@@ -9,7 +9,7 @@ on:
         description: 'sglang-for-sail source branch, independent of the workflow repository branch'
         required: true
         type: string
-        default: main
+        default: sail/v1.0.1
       package_name:
         description: 'Release package name for sglang'
         required: true
@@ -75,7 +75,7 @@ jobs:
       - name: Clone selected sglang-for-sail branch
         shell: bash
         env:
-          SOURCE_BRANCH: ${{ inputs.branch || 'main' }}
+          SOURCE_BRANCH: ${{ inputs.branch || 'sail/v1.0.1' }}
         run: |
           set -euo pipefail
           git check-ref-format "refs/heads/$SOURCE_BRANCH"
@@ -86,7 +86,7 @@ jobs:
         shell: bash
         working-directory: sglang-source
         env:
-          SOURCE_BRANCH: ${{ inputs.branch || 'main' }}
+          SOURCE_BRANCH: ${{ inputs.branch || 'sail/v1.0.1' }}
           KERNEL_TAG_VERSION: ${{ inputs.kernel_tag_version || '' }}
           SGLANG_TAG_VERSION: ${{ inputs.tag_version || '' }}
           REF_TYPE: ${{ github.ref_type }}

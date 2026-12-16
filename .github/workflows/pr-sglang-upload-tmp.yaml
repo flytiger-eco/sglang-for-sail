@@ -9,7 +9,7 @@ on:
         description: 'sglang-for-sail source branch, independent of the workflow repository branch'
         required: false
         type: string
-        default: release/v0.5.23
+        default: sail/v1.0.1
       sail_image:
         description: 'CUDA compatibility build image; empty uses the default temporary-upload image'
         required: false
@@ -37,7 +37,7 @@ on:
         description: 'sglang-for-sail source branch, independent of the workflow repository branch'
         required: true
         type: string
-        default: release/v0.5.23
+        default: sail/v1.0.1
       sail_image:
         description: 'CUDA compatibility build image; empty uses the default temporary-upload image'
         required: false
@@ -53,7 +53,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: cudafy-sglang-upload-tmp-${{ inputs.branch || 'release/v0.5.23' }}-${{ github.ref }}
+  group: cudafy-sglang-upload-tmp-${{ inputs.branch || 'sail/v1.0.1' }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -91,7 +91,7 @@ jobs:
         id: source
         shell: bash
         env:
-          SOURCE_BRANCH: ${{ inputs.branch || 'release/v0.5.23' }}
+          SOURCE_BRANCH: ${{ inputs.branch || 'sail/v1.0.1' }}
         run: |
           set -euo pipefail
           git check-ref-format "refs/heads/$SOURCE_BRANCH"
@@ -123,7 +123,7 @@ jobs:
         runner: ${{ fromJson(inputs.matrix || '["ZW-M890P"]') }}
         package: [sglang, sglang-kernel]
     concurrency:
-      group: cudafy-sglang-upload-tmp-${{ inputs.branch || 'release/v0.5.23' }}-${{ matrix.package }}-${{ matrix.runner }}-${{ github.ref }}
+      group: cudafy-sglang-upload-tmp-${{ inputs.branch || 'sail/v1.0.1' }}-${{ matrix.package }}-${{ matrix.runner }}-${{ github.ref }}
       cancel-in-progress: true
     steps:
       - name: Checkout workflow repository conversion tools
