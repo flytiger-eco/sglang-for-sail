@@ -69,12 +69,16 @@ jobs:
           date_tag=$(date -u +%y%m%d%H%M)
           short_sha="${GITHUB_SHA::7}"
           base_image=$(sed -n 's/^ARG PPU_BASE_IMAGE=//p' docker/ppu.Dockerfile)
-          if [[ ! "$base_image" =~ ^[^[:space:]]+:sdk([0-9]+\.[0-9]+\.[0-9]+)-[^[:space:]]*-cuda([0-9]+\.[0-9]+(\.[0-9]+)?)-[^[:space:]]+$ ]]; then
+          if [[ "$base_image" =~ ^[^[:space:]]+:sdk([0-9]+\.[0-9]+\.[0-9]+)-[^[:space:]]*-cuda([0-9]+\.[0-9]+(\.[0-9]+)?)-[^[:space:]]+$ ]]; then
+            sdk_version="${BASH_REMATCH[1]}"
+            cuda_version="${BASH_REMATCH[2]}"
+          elif [[ "$base_image" =~ -cuda([0-9]+\.[0-9]+(\.[0-9]+)?)-[^[:space:]]*-v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            cuda_version="${BASH_REMATCH[1]}"
+            sdk_version="${BASH_REMATCH[3]}"
+          else
             echo "::error::Cannot parse SDK/CUDA versions from Dockerfile PPU_BASE_IMAGE: ${base_image}"
             exit 1
           fi
-          sdk_version="${BASH_REMATCH[1]}"
-          cuda_version="${BASH_REMATCH[2]}"
           if [[ "$cuda_version" =~ ^[0-9]+\.[0-9]+$ ]]; then
             cuda_version="${cuda_version}.0"
           fi
