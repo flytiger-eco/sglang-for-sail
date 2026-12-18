@@ -242,20 +242,12 @@ jobs:
           [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
 
           base_image=$(sed -n 's/^ARG PPU_BASE_IMAGE=//p' "$dockerfile")
-          if [[ ! "$base_image" =~ :sdk([0-9]+\.[0-9]+\.[0-9]+)-[^[:space:]]*-cuda([0-9]+\.[0-9]+(\.[0-9]+)?)- ]]; then
-            echo "::error::Cannot read SDK and CUDA versions from $base_image"
-            exit 1
-          fi
-          sdk=${BASH_REMATCH[1]}
-          cuda=${BASH_REMATCH[2]}
-          if [[ "$cuda" =~ ^[0-9]+\.[0-9]+$ ]]; then
-            cuda="${cuda}.0"
-          fi
+          versions=$(bash scripts/ppu_image_versions.sh "$base_image")
 
           owner=$(tr '[:upper:]' '[:lower:]' <<< "$GITHUB_REPOSITORY_OWNER")
           image="ghcr.io/$owner/sglang-ppu-nightly"
           branch_tag=$(tr '/' '-' <<< "$BUILD_REF")
-          tag="${branch_tag}-$(date -u +%Y%m%d)-cuda${cuda}-sdk${sdk}-${commit:0:7}"
+          tag="${branch_tag}-$(date -u +%Y%m%d)-${versions}-${commit:0:7}"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "image_tag=$image:$tag" >> "$GITHUB_OUTPUT"
           echo "rolling_tag=$image:nightly-v1.0.1" >> "$GITHUB_OUTPUT"
