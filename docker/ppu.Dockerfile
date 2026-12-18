@@ -270,7 +270,8 @@ RUN if [ "${SGLANG_INSTALL_MODE}" = source ]; then \
         && export PATH="/root/.cargo/bin:${PATH}" \
         && if ! rustc --version || ! cargo --version; then \
             curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.rustup.rs \
-                | sh -s -- -y --no-modify-path --profile minimal --no-update-default-toolchain; \
+                | sh -s -- -y --no-modify-path --profile minimal --no-update-default-toolchain \
+            && rustup default 1.100.0; \
         fi \
         && rustc --version && cargo --version \
         && cp /build/sglang/python/pyproject_other.toml /build/sglang/python/pyproject.toml \
@@ -397,7 +398,8 @@ ENV PATH="/root/.cargo/bin:${PATH}"
 # Do not upgrade the base image's Rust toolchain in place.
 RUN if ! rustc --version || ! cargo --version; then \
         curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --no-modify-path --profile minimal --no-update-default-toolchain; \
+            | sh -s -- -y --no-modify-path --profile minimal --no-update-default-toolchain \
+        && rustup default 1.100.0; \
     fi \
     && rustc --version && cargo --version
 
