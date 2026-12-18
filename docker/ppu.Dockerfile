@@ -7,7 +7,7 @@
 # framework/runtime targets.
 # Use CUDA-compatible PPU wheels; source mode builds SGLang/kernel, while router remains precompiled.
 # NVIDIA-only components and kernels-community CUDA cubins are not installed.
-ARG PPU_BASE_IMAGE=pkg.flytiger-eco.com/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-cuda13.0-py312-20261103
+ARG PPU_BASE_IMAGE=pkg.flytiger-eco.com/docker_release/pytorch:2.13.0-ubuntu24.04-cuda13.0-py312-v2.2.2
 # The SGLang wheel provides runtime_common/tracing extras; install ray for the DeepGEMM tuner.
 # Avoid CUDA diffusion dependencies from all and torch-for-sail/triton-for-sail
 # wrapper distributions from all_sail.
@@ -36,7 +36,7 @@ ARG PPU_PACKAGES="\
     cpm-kernels==1.0.11+v0.1.0.ppu2.2.0 \
     cuda-bindings==13.0.0+v0.1.0.ppu2.2.0 \
     cuda-python==13.0.0+v0.1.0.ppu2.2.0 \
-    deep_ep==2.2.2+v0.1.0.ppu2.2.1 \
+    deep_ep==2.3.0+v0.1.0.ppu2.2.1 \
     https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-14-1641/deep_gemm-1.1.0.dev371+v1.1.0.ppu2.2.1.g1769bb1e-cp312-cp312-linux_x86_64.whl \
     fast-hadamard-transform==1.0.4.post1+v0.1.0.ppu2.2.0 \
     flash_mla==2.1.0+v1.1.0.ppu2.2.1 \
@@ -63,6 +63,7 @@ FROM ${PPU_BASE_IMAGE} AS base
 
 ARG PIP_DEFAULT_INDEX
 ARG UBUNTU_MIRROR
+ARG NVSHMEM_TARBALL_URL=https://pkg.flytiger-eco.com/artifactory/generic-local/NVSHMEM/v2.3.0/nvshmem-3.7.2-v13_ubuntu2404-v2.3.0.tar.gz
 
 # Use the base image interpreter containing SAIL torch, without a separate venv.
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -123,6 +124,25 @@ RUN --mount=type=cache,target=/var/cache/apt,id=ppu-base-apt \
     rdma-core \
     && rm -rf /var/lib/apt/lists/* \
     && apt-get clean
+
+# Install NVSHMEM and expose its environment to later build stages and runtime.
+RUN mkdir -p /opt/nvshmem \
+    && curl --fail --location --retry 3 --connect-timeout 30 \
+        "${NVSHMEM_TARBALL_URL}" -o /tmp/nvshmem.tar.gz \
+    && tar -xzf /tmp/nvshmem.tar.gz -C /opt/nvshmem --strip-components=1 \
+    && rm -f /tmp/nvshmem.tar.gz \
+    && if [ ! -f /opt/nvshmem/envsetup.sh ]; then \
+        nvshmem_envsetup="$(find /opt/nvshmem -maxdepth 3 -type f -name envsetup.sh | head -n 1)" \
+        && test -n "${nvshmem_envsetup}" \
+        && ln -s "${nvshmem_envsetup}" /opt/nvshmem/envsetup.sh; \
+    fi \
+    && source /opt/nvshmem/envsetup.sh \
+    && printf 'if [ -r /opt/nvshmem/envsetup.sh ]; then . /opt/nvshmem/envsetup.sh >/dev/null 2>&1; fi\n' > /opt/nvshmem/envsetup.bash \
+    && printf '. /opt/nvshmem/envsetup.bash\n' > /etc/profile.d/nvshmem.sh \
+    && chmod 644 /opt/nvshmem/envsetup.bash /etc/profile.d/nvshmem.sh
+# Source through a silent wrapper: envsetup.sh echoes status text that would pollute
+# stdout of every non-interactive bash (bash -c) and break scripts capturing output.
+ENV BASH_ENV=/opt/nvshmem/envsetup.bash
 
 RUN if [ -n "${PIP_DEFAULT_INDEX}" ]; then \
         python3 -m pip config set global.index-url "${PIP_DEFAULT_INDEX}"; \

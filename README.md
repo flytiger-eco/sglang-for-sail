@@ -23,11 +23,11 @@ Use a build environment with Git, a host C++ compiler, Ninja, the CUDA-compatibl
 PPU SDK, and matching Torch. For example:
 
 ```text
-pkg.flytiger-eco.com/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-cuda13.0-py312-20261103
+pkg.flytiger-eco.com/docker_release/pytorch:2.13.0-ubuntu24.04-cuda13.0-py312-v2.2.2
 ```
 
 This corresponds to Ubuntu 24.04, Python 3.12, CUDA compatibility runtime 13.0,
-SDK 2.2.1, and Torch 2.13.0. GitHub and the Flytiger package registry must be
+SDK 2.2.2, and Torch 2.13.0. GitHub and the Flytiger package registry must be
 reachable. The SGLang build also needs Rust and Protobuf; the source checkout
 provides setup helpers. Kernel setup fetches its pinned third-party dependencies.
 
