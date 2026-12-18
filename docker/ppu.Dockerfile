@@ -250,13 +250,34 @@ print(matches[0])' "${package}" "${value}"; \
     done \
     && ls -l /wheels
 
+# Share Rust setup with the dev image without adding Rust to the runtime image.
+COPY <<'BASH' /build/rust/ensure.sh
+set -eo pipefail
+# Reuse working toolchains to avoid in-place updates across OverlayFS layers.
+if ! rustc --version >/dev/null 2>&1 || ! cargo --version >/dev/null 2>&1; then
+    pin="$(dirname "$0")/rust-toolchain.toml"
+    if [[ -f "$pin" ]]; then
+        channel="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["toolchain"]["channel"])' "$pin")"
+    else
+        # A packages-mode dev build has no framework checkout.
+        channel=1.92
+    fi
+    if ! (command -v rustup && command -v rustc && command -v cargo) >/dev/null; then
+        curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
+    fi
+    rustup default "$channel"
+fi
+rustc --version
+cargo --version
+BASH
+
 ARG SGLANG_REPOSITORY
 ARG SGLANG_REF
 ARG SGLANG_SOURCE_COMMIT
 
 # Use the platform pyproject to avoid NVIDIA-only dependencies or replacing platform Torch.
 # Consume the source commit in a separate layer to preserve other PPU wheel caches.
-# Reuse preinstalled Rust; updating lower-layer toolchains can fail with EXDEV on OverlayFS.
 RUN if [ "${SGLANG_INSTALL_MODE}" = source ]; then \
         git clone --branch "${SGLANG_REF}" --single-branch \
             "${SGLANG_REPOSITORY}" /build/sglang \
@@ -266,12 +287,9 @@ RUN if [ "${SGLANG_INSTALL_MODE}" = source ]; then \
         fi \
         && git -C /build/sglang submodule update --init --recursive \
         && git -C /build/sglang rev-parse HEAD \
+        && cp /build/sglang/rust/rust-toolchain.toml /build/rust/ \
         && export PATH="/root/.cargo/bin:${PATH}" \
-        && if ! rustc --version || ! cargo --version; then \
-            curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.rustup.rs \
-                | sh -s -- -y --no-modify-path --profile minimal --no-update-default-toolchain; \
-        fi \
-        && rustc --version && cargo --version \
+        && bash /build/rust/ensure.sh \
         && cp /build/sglang/python/pyproject_other.toml /build/sglang/python/pyproject.toml \
         && cp /build/sglang/README.md /build/sglang/LICENSE /build/sglang/python/ \
         && MAX_JOBS=${MAX_JOBS} CARGO_BUILD_JOBS=${MAX_JOBS} PIP_EXTRA_INDEX_URL='' python3 -m pip wheel \
@@ -416,12 +434,8 @@ RUN --mount=type=cache,target=/var/cache/apt,id=ppu-framework-apt \
     && apt-get clean
 
 ENV PATH="/root/.cargo/bin:${PATH}"
-# Do not upgrade the base image's Rust toolchain in place.
-RUN if ! rustc --version || ! cargo --version; then \
-        curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --no-modify-path --profile minimal --no-update-default-toolchain; \
-    fi \
-    && rustc --version && cargo --version
+RUN --mount=type=bind,from=ppu_wheels_builder,source=/build/rust,target=/build/rust \
+    bash /build/rust/ensure.sh
 
 RUN --mount=type=cache,target=/root/.cache/pip \
     PIP_EXTRA_INDEX_URL='' python3 -m pip install -c /sgl-workspace/constraints.txt \
