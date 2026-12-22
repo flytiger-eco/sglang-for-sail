@@ -19,9 +19,9 @@ ARG SGLANG_REPOSITORY=https://github.com/t-head/sglang-for-sail.git
 ARG SGLANG_REF=release/v1.0.0
 # CI can pin a source commit to keep source, cache and image metadata consistent.
 ARG SGLANG_SOURCE_COMMIT=
-# In packages mode, accept a batch date, a full wheel URL, or a package version.
-ARG SGLANG_VER_OR_URL=1.0.0+v0.1.0.ppu2.2.2
-ARG SGL_KERNEL_VER_OR_URL=0.4.11+v0.1.0.ppu2.2.2
+# Optional package-mode overrides; empty values use the pins in PPU_PACKAGES.
+ARG SGLANG_VER_OR_URL=
+ARG SGL_KERNEL_VER_OR_URL=
 # Match the community v1.0.0 Python dependency pins.
 ARG TRANSFORMERS_VERSION=5.19.0
 ARG DEEPSEEK_RECIPE_VERSION=0.2.0
@@ -51,6 +51,8 @@ ARG PPU_PACKAGES="\
     pla==1.2.0+ppu2.2.1 \
     nvidia-dali-cuda130==1.53.0+v0.1.0.ppu2.2.0 \
     sailify==1.0.0+ppu2.2.1 \
+    sglang==1.0.0+v0.1.0.ppu2.2.2 \
+    sglang_kernel==0.4.11+v0.1.0.ppu2.2.2 \
     sglang_router==0.3.2+v0.1.0.ppu2.2.0 \
     sgl-router==0.1.0 \
     tilelang==0.1.12+v0.1.0.ppu2.2.0 \
@@ -211,8 +213,11 @@ RUN source "${PPU_SDK}/envsetup.sh" ppu \
         local package="$1" value="$2"; \
         value="${value#"${value%%[![:space:]]*}"}"; \
         value="${value%"${value##*[![:space:]]}"}"; \
-        if [[ -z "${value}" || "${value}" == *[[:space:]]* ]]; then \
-            printf '%s version/date/URL must be non-empty and contain no whitespace\n' "${package}" >&2; \
+        if [[ -z "${value}" ]]; then \
+            return 0; \
+        fi; \
+        if [[ "${value}" == *[[:space:]]* ]]; then \
+            printf '%s version/date/URL must contain no whitespace\n' "${package}" >&2; \
             return 1; \
         fi; \
         if [[ "${value}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{4}$ ]]; then \
@@ -236,13 +241,26 @@ print(matches[0])' "${package}" "${value}"; \
         && sgl_kernel_spec="$(resolve_wheel_spec sglang_kernel "${SGL_KERNEL_VER_OR_URL}")"; \
     fi \
     && mkdir -p /wheels \
-    && for spec in ${PPU_PACKAGES} ${PPU_TORCH_PACKAGES} ${sglang_spec} ${sgl_kernel_spec}; do \
-        if [ "${SGLANG_INSTALL_MODE}" = source ]; then \
-            case "${spec,,}" in \
-                sglang|sglang[=\<\>!~\[]*|*/sglang-*.whl) continue ;; \
-                sglang[-_.]kernel|sglang[-_.]kernel[=\<\>!~\[]*|*/sglang[-_]kernel-*.whl) continue ;; \
-            esac; \
-        fi; \
+    && sglang_selected=false \
+    && sgl_kernel_selected=false \
+    && set -- \
+    && for spec in ${PPU_PACKAGES} ${PPU_TORCH_PACKAGES}; do \
+        case "${spec,,}" in \
+            sglang|sglang[=\<\>!~\[]*|*/sglang-*.whl) \
+                if [ "${SGLANG_INSTALL_MODE}" = source ] || [ "${sglang_selected}" = true ]; then continue; fi; \
+                sglang_selected=true; \
+                spec="${sglang_spec:-${spec}}"; \
+                sglang_spec="" ;; \
+            sglang[-_.]kernel|sglang[-_.]kernel[=\<\>!~\[]*|*/sglang[-_]kernel-*.whl) \
+                if [ "${SGLANG_INSTALL_MODE}" = source ] || [ "${sgl_kernel_selected}" = true ]; then continue; fi; \
+                sgl_kernel_selected=true; \
+                spec="${sgl_kernel_spec:-${spec}}"; \
+                sgl_kernel_spec="" ;; \
+        esac; \
+        set -- "$@" "${spec}"; \
+    done \
+    && for spec in "$@" "${sglang_spec}" "${sgl_kernel_spec}"; do \
+        if [ -z "${spec}" ]; then continue; fi; \
         echo "==> Building ${spec}" \
         && MAX_JOBS=${MAX_JOBS} PIP_EXTRA_INDEX_URL='' python3 -m pip wheel \
             --no-cache-dir --no-deps --no-build-isolation \

@@ -1,6 +1,6 @@
 name: Release Docker Images (PPU Packages)
 
-# Manually build and publish to ghcr.io using the SGLang versions selected by workflow inputs.
+# Manually build and publish to ghcr.io using Dockerfile pins unless workflow inputs override them.
 # Use a separate image name to avoid overwriting source-built nightly images.
 on:
   workflow_dispatch:
@@ -11,15 +11,15 @@ on:
         type: boolean
         default: true
       SGLANG_VER_OR_URL:
-        description: 'SGLang wheel batch date (YYYY-MM-DD-HHMM), full wheel URL, or package version'
-        required: true
+        description: 'SGLang version, batch date (YYYY-MM-DD-HHMM), or full wheel URL; leave blank to use the Dockerfile pin'
+        required: false
         type: string
-        default: '1.0.0+v0.1.0.ppu2.2.2'
+        default: ''
       SGL_KERNEL_VER_OR_URL:
-        description: 'SGLang kernel wheel batch date (YYYY-MM-DD-HHMM), full wheel URL, or package version'
-        required: true
+        description: 'SGLang kernel version, batch date (YYYY-MM-DD-HHMM), or full wheel URL; leave blank to use the Dockerfile pin'
+        required: false
         type: string
-        default: '0.4.11+v0.1.0.ppu2.2.2'
+        default: ''
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -48,8 +48,8 @@ jobs:
             value="${!name}"
             value="${value#"${value%%[![:space:]]*}"}"
             value="${value%"${value##*[![:space:]]}"}"
-            if [[ -z "$value" || "$value" == *[[:space:]]* ]]; then
-              echo "::error::${name} must be non-empty and contain no whitespace"
+            if [[ "$value" == *[[:space:]]* ]]; then
+              echo "::error::${name} must contain no whitespace"
               exit 1
             fi
             printf '%s=%s\n' "$name" "$value" >> "$GITHUB_OUTPUT"
