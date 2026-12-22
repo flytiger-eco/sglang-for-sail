@@ -20,8 +20,8 @@ ARG SGLANG_REF=release/v1.0.0
 # CI can pin a source commit to keep source, cache and image metadata consistent.
 ARG SGLANG_SOURCE_COMMIT=
 # In packages mode, accept a batch date, a full wheel URL, or a package version.
-ARG SGLANG_VER_OR_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-16-1717/sglang-1.0.0-1gcbd35125d7b3-cp312-cp312-linux_x86_64.whl
-ARG SGL_KERNEL_VER_OR_URL=https://pkg.flytiger-eco.com/artifactory/pypi_tmp/2026-12-16-1717/sglang_kernel-0.4.11-1gcbd35125d7b3-cp310-abi3-linux_x86_64.whl
+ARG SGLANG_VER_OR_URL=1.0.0+v0.1.0.ppu2.2.2
+ARG SGL_KERNEL_VER_OR_URL=0.4.11+v0.1.0.ppu2.2.2
 # Match the community v1.0.0 Python dependency pins.
 ARG TRANSFORMERS_VERSION=5.19.0
 ARG DEEPSEEK_RECIPE_VERSION=0.2.0
