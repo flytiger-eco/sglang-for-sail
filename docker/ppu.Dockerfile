@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # Install SGLang/kernel from PPU_PACKAGES by default; source mode builds both wheels in the image.
 # docker build -f docker/ppu.Dockerfile --target runtime -t sglang-ppu:release-v1.0.0 .
 # docker build -f docker/ppu.Dockerfile --build-arg SGLANG_INSTALL_MODE=source -t sglang-ppu-nightly:release-v1.0.0 .
