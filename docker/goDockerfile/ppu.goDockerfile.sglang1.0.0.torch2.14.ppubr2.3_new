@@ -1,6 +1,6 @@
 # eco-source-ref: release/v1.0.0
 # eco-dockerfile-ref: release/v1.0.0/docker/ppu.Dockerfile
-# eco-replace: BASE_IMAGE pytorch:2.14.0+v0.1.0, cuda:13.0, ubuntu2404, ppubr23-gotag, py312
+# eco-replace: BASE_IMAGE pytorch:2.14.1+v0.1.0, cuda:13.0, ubuntu2404, ppubr23-gotag, py312
 # eco-replace: acext==1.1.0+v0.2.0
 # eco-replace: cpm-kernels==1.0.11+v0.1.0
 # eco-replace: cuda-bindings==13.0.0+v0.1.0
