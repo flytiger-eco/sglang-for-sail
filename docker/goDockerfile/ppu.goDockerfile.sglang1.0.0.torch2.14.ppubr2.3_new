@@ -6,24 +6,24 @@
 # eco-replace: cuda-bindings==13.0.0+v0.1.0
 # eco-replace: cuda-python==13.0.0+v0.1.0
 # eco-replace: deep_ep==2.3.0+v0.1.0
-# eco-replace: deep_gemm==main, gotag
+# eco-replace: deep_gemm==master, latest
 # eco-replace: fast-hadamard-transform==1.0.4.post1+v0.1.0
-# eco-replace: flash_mla==main, gotag
-# eco-replace: flash_attn==v2.8.2, gotag
-# eco-replace: flash_attn_3==v2.8.2, gotag
+# eco-replace: flash_mla==main, latest
+# eco-replace: flash_attn==v2.8.2, latest
+# eco-replace: flash_attn_3==v2.8.2, latest
 # eco-replace: flashinfer_python==0.6.18+v0.2.0
 # eco-replace: mooncake==0.3.12.post1+v0.1.0
-# eco-replace: msa-for-sail==0.1.1+v0.1.2
-# eco-replace: deep_select==main, gotag
-# eco-replace: pla==main, gotag
+# eco-replace: msa-for-sail==main, latest
+# eco-replace: deep_select==main, latest
+# eco-replace: pla==main, latest
 # eco-replace: nvidia-dali-cuda130==1.53.0+v0.1.0
 # eco-replace: sailify==main, latest
 # eco-replace: sglang==1.0.0+v0.1.0
 # eco-replace: sglang_kernel==0.4.11+v0.1.0
 # eco-replace: sglang_router==0.3.2+v0.1.0
-# eco-replace: tilelang==0.1.15+v0.1.0
+# eco-replace: tilelang==v0.1.15, latest
 # eco-replace: torch_memory_saver==0.0.9+v0.1.0
 # eco-replace: torchao==0.17.0+v0.1.0
 # eco-replace: torchcodec==0.15.0+v0.1.0
-# eco-replace: triton==release/3.8.x, gotag
+# eco-replace: triton==release/3.8.x, latest
 # eco-replace: torchaudio==2.11.0+v0.1.0
