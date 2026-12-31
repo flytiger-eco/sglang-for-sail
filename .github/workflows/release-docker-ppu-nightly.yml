@@ -35,12 +35,19 @@ env:
 
 jobs:
   build:
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      tag: ${{ steps.meta.outputs.tag }}
+      digest: ${{ steps.publish.outputs.digest }}
     # x86_64 Ubuntu 24.04 runner used for the PPU image build.
     runs-on: x86-ubuntu2404-8-32
     timeout-minutes: 90
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: 6e3724f2bdeba6f7261bc70dd3a2f0504e6329ac
+          persist-credentials: false
 
       - name: Pin SGLang source commit
         id: source
@@ -84,12 +91,8 @@ jobs:
             cuda_version="${cuda_version}.0"
           fi
           echo "base_image=${base_image}" >> "$GITHUB_OUTPUT"
-          # Docker tags forbid "/" and some git-allowed chars, so sanitize the
-          # branch name (e.g. feat/foo -> feat-foo) before embedding it.
-          branch=$(echo "$GITHUB_REF_NAME" | sed 's|/|-|g; s/[^A-Za-z0-9._-]/-/g')
           echo "image=ghcr.io/${owner_lc}/sglang-ppu-nightly" >> "$GITHUB_OUTPUT"
-          echo "tag=${branch}-${date_tag}-cuda${cuda_version}-sdk${sdk_version}-${short_sha}" >> "$GITHUB_OUTPUT"
-          echo "rolling=nightly-v1.0.1" >> "$GITHUB_OUTPUT"
+          echo "tag=pr-nccl-v101-6e3724f2-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GitHub Packages
         uses: docker/login-action@v3
@@ -99,6 +102,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push image
+        id: publish
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -106,9 +110,7 @@ jobs:
           platforms: linux/amd64
           push: ${{ inputs.push || github.event_name != 'workflow_dispatch' }}
           provenance: false
-          tags: |
-            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
-            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.rolling }}
+          tags: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
           build-args: |
             PPU_BASE_IMAGE=${{ steps.meta.outputs.base_image }}
             SGLANG_INSTALL_MODE=source
@@ -119,9 +121,44 @@ jobs:
             SGLANG_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
             SGLANG_IMAGE_TAG=${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
 
-      - name: Write image address to job summary
+  verify:
+    if: github.event_name == 'workflow_dispatch' && inputs.push
+    needs: build
+    runs-on: x86-ubuntu2404-8-32
+    timeout-minutes: 30
+    permissions:
+      packages: read
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Pull the published digest and check imports without shell initialization
+        shell: bash
+        env:
+          IMAGE: ${{ needs.build.outputs.image }}
+          TAG: ${{ needs.build.outputs.tag }}
+          DIGEST: ${{ needs.build.outputs.digest }}
         run: |
-          printf 'PPU image: `%s:%s` (rolling `%s:%s`)\n' \
-            "${{ steps.meta.outputs.image }}" "${{ steps.meta.outputs.tag }}" \
-            "${{ steps.meta.outputs.image }}" "${{ steps.meta.outputs.rolling }}" \
-            | tee -a "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          ref="$IMAGE@$DIGEST"
+          echo "$IMAGE:$TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "$ref" | tee -a "$GITHUB_STEP_SUMMARY"
+          docker pull "$ref"
+          docker run --rm -i --entrypoint python3 "$ref" -B - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import ctypes, hashlib, importlib.metadata, pathlib
+          import torch, deep_ep, deep_ep._C
+          from deep_ep import Buffer, ElasticBuffer
+          import sglang, sgl_kernel, deep_gemm, flash_attn
+          from torch import distributed
+          nccl = ctypes.CDLL("libnccl.so.2")
+          version = ctypes.c_int()
+          assert nccl.ncclGetVersion(ctypes.byref(version)) == 0
+          assert version.value == 23004 and hasattr(nccl, "ncclTeamWorld")
+          assert sglang.__version__.split("+")[0].startswith("1.0.1"), sglang.__version__
+          print("NCCL runtime", version.value, "SGLang", sglang.__version__, "torch", torch.__version__)
+          print("DeepEP", importlib.metadata.version("deep-ep"), deep_ep.__file__)
+          print("Extension SHA256", hashlib.sha256(pathlib.Path(deep_ep._C.__file__).read_bytes()).hexdigest())
+          print("Imports passed for torch, deep_ep, sglang, sgl_kernel, deep_gemm, flash_attn")
+          PY
