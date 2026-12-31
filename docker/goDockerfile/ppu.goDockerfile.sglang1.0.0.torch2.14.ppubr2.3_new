@@ -18,8 +18,8 @@
 # eco-replace: pla==main, latest
 # eco-replace: nvidia-dali-cuda130==1.53.0+v0.1.0
 # eco-replace: sailify==main, latest
-# eco-replace: sglang==1.0.0+v0.1.0
-# eco-replace: sglang_kernel==0.4.11+v0.1.0
+# eco-replace: sglang==sail/v1.0.0_sdk2.3.0, latest
+# eco-replace: sglang_kernel==sail/v1.0.0_sdk2.3.0, latest
 # eco-replace: sglang_router==0.3.2+v0.1.0
 # eco-replace: tilelang==v0.1.15, latest
 # eco-replace: torch_memory_saver==0.0.9+v0.1.0
