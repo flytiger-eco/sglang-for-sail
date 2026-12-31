@@ -89,7 +89,6 @@ CUDA_FLAGS_SOURCE = """sgl_kernel_cuda_flags = [
     "-fPIC",
     "-gencode=arch=compute_80,code=sm_80",
     "-gencode=arch=compute_89,code=sm_89",
-    "-std=c++17",
     "-DFLASHINFER_ENABLE_F16",
     "-DCUTE_USE_PACKED_TUPLE=1",
     "-DCUTLASS_ENABLE_TENSOR_CORE_MMA=1",
