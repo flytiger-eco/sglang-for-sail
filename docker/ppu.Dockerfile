@@ -65,6 +65,8 @@ FROM ${PPU_BASE_IMAGE} AS base
 ARG PIP_DEFAULT_INDEX
 ARG UBUNTU_MIRROR
 ARG NVSHMEM_TARBALL_URL=https://pkg.flytiger-eco.com/artifactory/generic-local/NVSHMEM/v2.3.0/nvshmem-3.7.2-v13_ubuntu2404-v2.3.0.tar.gz
+ARG NCCL_TARBALL_URL=https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v2.3.0/nccl-2.30.4-v13_ubuntu2404_sdk-v2.3.0.tar.gz
+ARG NCCL_SHA256=7a19f31f627dc4633c87ac9364f07def105bcbdf82ed9af867a5e505c5bcb384
 
 # Use the base image interpreter containing SAIL torch, without a separate venv.
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -126,6 +128,18 @@ RUN --mount=type=cache,target=/var/cache/apt,id=ppu-base-apt \
     && rm -rf /var/lib/apt/lists/* \
     && apt-get clean
 
+# DeepEP needs ncclTeamWorld and other device APIs missing from the base wrapper.
+# Only replace the wrapper when its bundled PCCL matches the base image.
+RUN curl --fail --location --retry 3 --connect-timeout 30 \
+        "${NCCL_TARBALL_URL}" -o /tmp/nccl.tar.gz \
+    && echo "${NCCL_SHA256}  /tmp/nccl.tar.gz" | sha256sum -c - \
+    && mkdir -p /tmp/nccl \
+    && tar -xzf /tmp/nccl.tar.gz -C /tmp/nccl --strip-components=1 \
+    && cmp /tmp/nccl/lib/libpccl.so.2 /usr/local/pccl/lib/libpccl.so.2 \
+    && rm -rf /usr/local/pccl/nccl_wrapper \
+    && mv /tmp/nccl/nccl_wrapper /usr/local/pccl/nccl_wrapper \
+    && rm -rf /tmp/nccl /tmp/nccl.tar.gz
+
 # Install NVSHMEM and expose its environment to later build stages and runtime.
 RUN mkdir -p /opt/nvshmem \
     && curl --fail --location --retry 3 --connect-timeout 30 \
@@ -144,6 +158,8 @@ RUN mkdir -p /opt/nvshmem \
 # Source through a silent wrapper: envsetup.sh echoes status text that would pollute
 # stdout of every non-interactive bash (bash -c) and break scripts capturing output.
 ENV BASH_ENV=/opt/nvshmem/envsetup.bash
+# Direct Python invocations (including docker exec) do not source BASH_ENV.
+ENV LD_LIBRARY_PATH="/opt/nvshmem/nvshmem_wrapper/lib:/opt/nvshmem/lib:${LD_LIBRARY_PATH}"
 
 RUN if [ -n "${PIP_DEFAULT_INDEX}" ]; then \
         python3 -m pip config set global.index-url "${PIP_DEFAULT_INDEX}"; \
@@ -392,6 +408,7 @@ RUN mkdir -p /sgl-workspace/sglang /root/.cache/huggingface /root/.cache/sglang 
     && python3 -c "import sglang, sglang_router, torch, deepseek_recipe; from importlib.metadata import version; assert version('transformers') == '${TRANSFORMERS_VERSION}'; assert version('sgl-deepseek-recipe') == '${DEEPSEEK_RECIPE_VERSION}'; print('sglang:', sglang.__version__, 'sglang-kernel:', version('sglang-kernel'), 'sglang-router:', version('sglang-router'), 'sgl-router:', version('sgl-router'), 'torch:', torch.__version__, 'transformers:', version('transformers'), 'sgl-deepseek-recipe:', version('sgl-deepseek-recipe'))"
 
 RUN python3 -c "from torchcodec.decoders import AudioDecoder, VideoDecoder; from importlib.metadata import version; print('TorchCodec audio/video decoders loaded successfully:', version('torchcodec'))"
+RUN ["python3", "-c", "import torch, deep_ep; from deep_ep import Buffer, ElasticBuffer; print('DeepEP loaded successfully:', deep_ep.__file__)"]
 
 # Check the resolved versions and load native extensions before publishing either target.
 RUN python3 - <<'PY'
