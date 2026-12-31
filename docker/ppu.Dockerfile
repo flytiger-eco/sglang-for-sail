@@ -73,7 +73,6 @@ ARG NVSHMEM_TARBALL_URL=https://pkg.flytiger-eco.com/artifactory/generic-local/N
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_BREAK_SYSTEM_PACKAGES=1 \
     PIP_ROOT_USER_ACTION=ignore \
-    PIP_EXTRA_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
     PPU_SDK=/usr/local/PPU_SDK \
     PPU_HOME=/usr/local/PPU_SDK
 # Preserve the base image's CUDA_HOME/CUDA_PATH for its actual compiler mode.
