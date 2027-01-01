@@ -6,7 +6,7 @@
 # eco-replace: cuda-bindings==13.0.0+v0.1.0
 # eco-replace: cuda-python==13.0.0+v0.1.0
 # eco-replace: deep_ep==2.3.0+v0.1.0
-# eco-replace: deep_gemm==master, commit==df602d35a3806dd658f197cb84eeac4a6cc591fa
+# eco-replace: deep_gemm==main, commit==df602d35a3806dd658f197cb84eeac4a6cc591fa
 # eco-replace: fast-hadamard-transform==1.0.4.post1+v0.1.0
 # eco-replace: flash_mla==main, commit==5fc1f6faf966a7c30bbe48bbaf7894d54cad931b
 # eco-replace: flash_attn==v2.8.2, commit==42dddad4fe14beaf5fbcf77f0c5bcb01c7afb923
@@ -15,7 +15,7 @@
 # eco-replace: mooncake==0.3.12.post1+v0.1.0
 # eco-replace: msa-for-sail==main, commit==0df25293557cb080a86031d92eb633ac825df58a
 # eco-replace: deep_select==main, commit==4f5f2a39be5d21e07de76482a535fffb52c34a54
-# eco-replace: pla==main, commit==273418c9d720cc83e9e8a6c414fb4b8bfa63fdef
+# eco-replace: pla==master, commit==273418c9d720cc83e9e8a6c414fb4b8bfa63fdef
 # eco-replace: nvidia-dali-cuda130==1.53.0+v0.1.0
 # eco-replace: sailify==main, commit==a38d30d061b81d8b6782972a9bede67378261e28
 # eco-replace: sglang==sail/v1.0.0_sdk2.3.0, latest
